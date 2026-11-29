@@ -4203,7 +4203,7 @@ public struct DownloadResult: Sendable {
     }
 
     nonisolated private static let pageFileListRegex = try? NSRegularExpression(pattern: #"&quot;mp4&quot;:\[1,\[(.*?)\]\]\]"#)
-    nonisolated private static let pageFileRegex = try? NSRegularExpression(pattern: #"https:/{2}[A-Za-z0-9.-]+/[^&"\s]+?(?:_(\d+))?\.mp4"#)
+    nonisolated private static let pageFileRegex = try? NSRegularExpression(pattern: #"https:[^&"\s]+?(?:_(\d+))?\.mp4"#)
 
     /// The signed MP4 files in the player's props (an Astro island, so HTML-escaped
     /// JSON), largest first. Older uploads have one file with no height suffix.
