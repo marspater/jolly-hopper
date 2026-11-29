@@ -1345,7 +1345,7 @@ class YtdlpService: ObservableObject {
 
         if isGFFURL(url) {
             LoggerService.shared.log("Initiating protected-site media info resolution for: \(LoggerService.sanitizeURLForLog(url))", level: .info)
-            if let gffMedia = await resolveGFFMediaInfo(url: url) {
+            if let gffMedia = try await resolveGFFMediaInfo(url: url) {
                 LoggerService.shared.log("Protected-site media successfully extracted: '\(gffMedia.title)' with stream: \(LoggerService.sanitizeURLForLog(gffMedia.streamURL))", level: .info)
                 let quality = gffMedia.quality ?? "720p"
                 let height = Int(quality.replacingOccurrences(of: "p", with: "")) ?? 720
@@ -2038,7 +2038,13 @@ public struct DownloadResult: Sendable {
                     formatOptions.selectedFormatId = nil
                 }
             }
-            targetURL = media.manifestUrl ?? targetURL
+            var stream = media.manifestUrl
+            if captureSite.source == .pageFiles {
+                let pick = formatOptions.selectedFormatId
+                    ?? media.resolveSelectedFormats(options: formatOptions).first(where: { !$0.isAudioOnly })?.formatId
+                stream = media.formats?.first(where: { $0.formatId == pick })?.manifestUrl ?? stream
+            }
+            targetURL = stream ?? targetURL
             customResolvedTitle = media.title
             customEmbedURL = media.webpageUrl
             customThumbnailURL = media.thumbnail
@@ -2066,7 +2072,7 @@ public struct DownloadResult: Sendable {
             ) {
                 (targetURL, customResolvedTitle, customEmbedURL, customThumbnailURL) =
                     (reused.streamURL, reused.title, reused.embedURL, reused.thumbnailURL)
-            } else if let gffMedia = await resolveGFFMediaInfo(url: url) {
+            } else if let gffMedia = try await resolveGFFMediaInfo(url: url) {
                 targetURL = gffMedia.streamURL
                 customResolvedTitle = gffMedia.title
                 customEmbedURL = gffMedia.embedURL
@@ -3223,7 +3229,8 @@ public struct DownloadResult: Sendable {
                 return true
             }
             if let u = url {
-                if isGuywhURL(u) || isGFFURL(u) || isBoyfriendTVURL(u) || isBeegURL(u) {
+                if isGuywhURL(u) || isGFFURL(u) || isBoyfriendTVURL(u) || isBeegURL(u) ||
+                    playerCaptureSite(for: u)?.source == .pageFiles {
                     return true
                 }
                 if isBestCamURL(u) || isStarwankURL(u) || isPussyspaceURL(u) {
@@ -4125,6 +4132,15 @@ public struct DownloadResult: Sendable {
     struct PlayerCaptureSite: Sendable, Equatable {
         let host: String
         let name: String
+        /// Where the stream comes from when it needn't be captured in WebKit.
+        enum Source: Sendable, Equatable {
+            case player
+            /// The page lists the player's files.
+            case pageFiles
+            /// The page names a video that the platform's playback route resolves.
+            case playbackRoute
+        }
+        var source = Source.player
     }
 
     /// The capture site for a URL or bare host, matching the host or a subdomain.
@@ -4137,8 +4153,11 @@ public struct DownloadResult: Sendable {
             // caches that variant for days, so its signed video URL has already expired.
             PlayerCaptureSite(host: "gayporno.fm", name: "GayPorno.fm"),
             // The site answers 403 to that same identity request, before any media is found.
-            PlayerCaptureSite(host: "justthegays.tv", name: "JustTheGays"),
-            PlayerCaptureSite(host: "justthegays.com", name: "JustTheGays")
+            // In WebKit its player gets the 5-minute playlist whose segments need X-Chunk.
+            PlayerCaptureSite(host: "justthegays.tv", name: "JustTheGays", source: .playbackRoute),
+            PlayerCaptureSite(host: "justthegays.com", name: "JustTheGays", source: .playbackRoute),
+            // yt-dlp follows the page's JSON-LD embedUrl, which it doesn't support either.
+            PlayerCaptureSite(host: "gaymaletube.name", name: "GayMaleTube", source: .pageFiles)
         ].first { host == $0.host || host.hasSuffix("." + $0.host) }
     }
 
@@ -4164,12 +4183,51 @@ public struct DownloadResult: Sendable {
               ["http", "https"].contains(frame.scheme?.lowercased() ?? ""),
               stream.host?.isEmpty == false,
               stream.user == nil,
-              stream.password == nil else {
+              stream.password == nil,
+              // Page text picks these; jobs without the egress proxy must not reach local hosts.
+              ExternalDownloadTargetPolicy.isAllowed(stream, resolveDNS: false) else {
             return nil
         }
         let lower = url.lowercased()
         guard !["/vast", "preroll", "/ads/", "/ad/"].contains(where: { lower.contains($0) }) else { return nil } // NOSONAR
         return CapturedStream(url: url, frameURL: frameURL)
+    }
+
+    /// The scheme, host and port of `url`, with no path.
+    nonisolated static func siteRootURL(of url: URL) -> URL? {
+        var root = URLComponents()
+        root.scheme = url.scheme
+        root.host = url.host
+        root.port = url.port
+        return root.url
+    }
+
+    nonisolated private static let pageFileListRegex = try? NSRegularExpression(pattern: #"&quot;mp4&quot;:\[1,\[(.*?)\]\]\]"#)
+    nonisolated private static let pageFileRegex = try? NSRegularExpression(pattern: #"https:[^&"\s]+?(?:_(\d+))?\.mp4"#)
+
+    /// The signed MP4 files in the player's props (an Astro island, so HTML-escaped
+    /// JSON), largest first. Older uploads have one file with no height suffix.
+    /// The page's HLS URL is a template the player fills in.
+    nonisolated static func pagePlayerFiles(html: String, pageURL: URL) -> [(height: Int, stream: CapturedStream)] {
+        guard let listRegex = pageFileListRegex, let fileRegex = pageFileRegex,
+              let list = firstRegexCapture(in: html, regexes: [listRegex], transform: { $0 }) else { return [] }
+        let range = NSRange(list.startIndex..., in: list)
+        return fileRegex.matches(in: list, range: range)
+            .compactMap { match -> (height: Int, stream: CapturedStream)? in
+                guard let urlRange = Range(match.range, in: list),
+                      let stream = capturedStream(url: String(list[urlRange]), frameURL: pageURL.absoluteString) else { return nil }
+                let height = Range(match.range(at: 1), in: list).flatMap { Int(list[$0]) } ?? 0
+                return (height, stream)
+            }
+            .sorted { $0.height > $1.height }
+    }
+
+    nonisolated private static let pageVideoIdRegex = try? NSRegularExpression(pattern: #"video:\{id:"([0-9]+-[a-z0-9]+)""#)
+
+    /// The id of the page's own video in its SvelteKit data (related videos come first).
+    nonisolated static func pageVideoId(html: String) -> String? {
+        guard let regex = pageVideoIdRegex else { return nil }
+        return firstRegexCapture(in: html, regexes: [regex], transform: { $0 })
     }
 
     /// Runs in every frame. In the page it starts lazy (`data-src`) player frames;
@@ -4353,8 +4411,28 @@ public struct DownloadResult: Sendable {
             throw YtdlpError.downloadFailed(String(format: LanguageService.s("ytdlp_err_unsupported_url"), site.name))
         }
         let capture: BrowserCapture
+        var listedFormats: [MediaFormat]?
         if let loader = browserCaptureLoader {
             capture = try await loader(pageURL)
+        } else if site.source != .player {
+            let html = await fetchProtectedPageHTML(pageURL: pageURL, targetURL: url, rawCookies: nil, fallbackHost: site.host)
+            var streams: [CapturedStream] = []
+            if site.source == .pageFiles {
+                let files = Self.pagePlayerFiles(html: html, pageURL: pageURL)
+                streams = files.map(\.stream)
+                // One format per file, so a pick or resolution ceiling reaches the smaller ones.
+                if files.count > 1, files.allSatisfy({ $0.height > 0 }) {
+                    listedFormats = Self.protectedSiteFormats(from: files.map { ("\($0.height)p", $0.stream.url, $0.height) })
+                }
+            } else if let videoId = Self.pageVideoId(html: html),
+                      let route = Self.siteRootURL(of: pageURL)?.appending(components: "api", "video", "playback"),
+                      let playlist = try await gffPlaybackPlaylist(route: route, videoId: videoId, referer: url),
+                      let stream = Self.capturedStream(url: playlist, frameURL: url) {
+                streams = [stream]
+            }
+            // URLSession reports a cancel as URLError(.cancelled), which reads as "no playlist".
+            try Task.checkCancellation()
+            capture = BrowserCapture(pageHTML: html, streams: streams)
         } else {
             guard processRunner is DefaultYtdlpProcessRunner else { throw YtdlpError.cloudflareBlocked }
             let requestedAt = Date()
@@ -4369,7 +4447,8 @@ public struct DownloadResult: Sendable {
         }
 
         let title = Self.firstRegexCapture(in: capture.pageHTML, regexes: Self.ogTitleRegexes) { raw in
-            let value = raw.decodingHTMLEntities().trimmingCharacters(in: .whitespacesAndNewlines)
+            var value = raw.decodingHTMLEntities().trimmingCharacters(in: .whitespacesAndNewlines)
+            if value.lowercased().hasSuffix(" - " + site.host) { value = String(value.dropLast(site.host.count + 3)) }
             return value.isEmpty ? nil : value
         }
         let thumbnail = Self.protectedThumbnail(in: capture.pageHTML, regexes: Self.ogImageRegexes)
@@ -4413,7 +4492,7 @@ public struct DownloadResult: Sendable {
                 thumbnail: thumbnail ?? parsed.thumbnail,
                 duration: parsed.duration,
                 uploader: site.name,
-                formats: parsed.formats,
+                formats: listedFormats ?? parsed.formats,
                 webpageUrl: stream.frameURL,
                 originalUrl: stream.url,
                 formatProtocol: stream.url.contains(".m3u8") ? "m3u8_native" : "https",
@@ -4478,7 +4557,8 @@ public struct DownloadResult: Sendable {
     private func isBoyfriendTVURL(_ urlOrHost: String) -> Bool {
         let host = (URL(string: urlOrHost)?.host ?? urlOrHost).lowercased()
         return host == "boyfriend.tv" || host.hasSuffix(".boyfriend.tv") ||
-               host == "boyfriendtv.com" || host.hasSuffix(".boyfriendtv.com")
+               host == "boyfriendtv.com" || host.hasSuffix(".boyfriendtv.com") ||
+               host == "bftv.tv" || host.hasSuffix(".bftv.tv")
     }
 
     nonisolated static func boyfriendTVAlternateURL(for urlString: String) -> String? {
@@ -4640,6 +4720,16 @@ public struct DownloadResult: Sendable {
         }
         let existingKeys = Set(existing.map(key))
         return cookies.filter { !existingKeys.contains(key($0)) }
+    }
+
+    /// The site's own login page (the notice's Login link), returning to `pageURL` after sign-in.
+    nonisolated static func boyfriendTVLoginURL(returningTo pageURL: URL) -> URL? {
+        guard let login = siteRootURL(of: pageURL)?.appending(component: "login", directoryHint: .isDirectory),
+              var components = URLComponents(url: login, resolvingAgainstBaseURL: false) else { return nil }
+        // queryItems would leave `&` and `=` in the value unescaped.
+        guard let returnTo = pageURL.absoluteString.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return nil }
+        components.percentEncodedQuery = "fw=\(returnTo)"
+        return components.url
     }
 
     /// First path segment after any two-letter language prefix; nil on the home page.
@@ -4959,6 +5049,12 @@ public struct DownloadResult: Sendable {
                 if !awaitingSignIn {
                     awaitingSignIn = true
                     deadline = Date().addingTimeInterval(300)
+                    // The notice's Login link loads /login/ by XHR. Cloudflare checks that path but not
+                    // video pages, so the XHR fails and the site shows a fake "500". As a page, the
+                    // check runs in this window; after sign-in the site follows `fw` back to the video.
+                    if let loginURL = Self.boyfriendTVLoginURL(returningTo: url) {
+                        webView.load(URLRequest(url: loginURL))
+                    }
                 }
                 reloadedFromHome = false
                 continue
@@ -4968,6 +5064,7 @@ public struct DownloadResult: Sendable {
             // home page, where a finished sign-in may end up, returns to the video.
             if awaitingSignIn {
                 settledPolls = 0
+                _ = presentWindow(titleKey: "site_sign_in_title", result: "login-page") // undo the check's title
                 guard let path = webView.url?.path else { continue }
                 let section = Self.boyfriendTVSection(ofPath: path)
                 if lastSignInPage != section ?? "home" {
@@ -5557,10 +5654,10 @@ public struct DownloadResult: Sendable {
         "<h1[^>]*>([^<]+)</h1>"
     ].compactMap { try? NSRegularExpression(pattern: $0, options: .caseInsensitive) }
 
-    // The player reads `data-manifest` (a /play/<id>/manifest route that
-    // redirects to the CDN's index.m3u8) and `data-duration` in seconds.
-    nonisolated private static let gffManifestRegex = try? NSRegularExpression(
-        pattern: #"data-manifest=["'](https://gayforfans\.com/play/[A-Za-z0-9_-]+/manifest)["']"#
+    // The player reads `data-playback` (a route that answers a POST with the
+    // CDN playlist) and `data-duration` in seconds.
+    nonisolated private static let gffPlaybackRegex = try? NSRegularExpression(
+        pattern: #"data-playback=["'](https://gayforfans\.com/videos/[A-Za-z0-9_-]+/playback)["']"#
     )
     nonisolated private static let gffDurationRegex = try? NSRegularExpression(pattern: #"data-duration=["'](\d+)["']"#)
 
@@ -6254,11 +6351,14 @@ public struct DownloadResult: Sendable {
         return host == "gff.network" || host.hasSuffix(".gff.network")
     }
 
-    /// The manifest route's redirect target, when it is a public HLS playlist.
-    nonisolated static func acceptedGFFPlaylistURL(_ finalURL: URL?) -> String? {
-        guard let finalURL, finalURL.path.lowercased().hasSuffix(".m3u8"),
-              ExternalDownloadTargetPolicy.isAllowed(finalURL, resolveDNS: false) else { return nil }
-        return finalURL.absoluteString
+    /// The `src` of the playback route's answer, when it is a public HLS playlist on the site's CDN.
+    nonisolated static func gffPlaybackPlaylistURL(_ data: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let src = object["src"] as? String, isGFFMediaURL(src),
+              let url = URL(string: src), url.scheme?.lowercased() == "https",
+              url.path.lowercased().hasSuffix(".m3u8"),
+              ExternalDownloadTargetPolicy.isAllowed(url, resolveDNS: false) else { return nil }
+        return src
     }
 
     struct GFFExtractedMedia {
@@ -6279,7 +6379,7 @@ public struct DownloadResult: Sendable {
                   let captured = Range(match.range(at: 1), in: html) else { return nil }
             return String(html[captured])
         }
-        guard let manifest = firstCapture(gffManifestRegex) else { return nil }
+        guard let playback = firstCapture(gffPlaybackRegex) else { return nil }
 
         var title = "GayForFans Video"
         for regex in gffTitleRegexes {
@@ -6296,7 +6396,7 @@ public struct DownloadResult: Sendable {
         }
         let thumbnail = gffThumbRegexes.lazy.compactMap { firstCapture($0) }.first
         return GFFExtractedMedia(
-            streamURL: manifest,
+            streamURL: playback,
             embedURL: pageURL,
             title: title,
             thumbnailURL: thumbnail,
@@ -6305,9 +6405,43 @@ public struct DownloadResult: Sendable {
         )
     }
 
-    /// The site is public: one page request finds the player manifest, so no
+    /// Asks a GayForFans-platform playback route for the CDN playlist. `native` is the path
+    /// for Safari's built-in player: a playlist valid for 3 hours whose segments need no
+    /// X-Chunk header (hls.js gets a 5-minute one that does). JustTheGays names the video
+    /// in the body; GayForFans puts it in the route.
+    /// Network failures (URLError) mean no playlist; a cancel propagates.
+    private func gffPlaybackPlaylist(route: URL, videoId: String?, referer: String) async throws -> String? {
+        var body: [String: Any] = ["native": true]
+        body["videoId"] = videoId
+        var request = URLRequest(url: route)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 15
+        // Cloudflare answers 403 to a non-browser user agent.
+        request.setValue(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            forHTTPHeaderField: "User-Agent"
+        )
+        request.setValue(referer, forHTTPHeaderField: "Referer")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        do {
+            let (data, response) = try await EgressBoundary.session.boundedData(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard status == 200, let playlist = Self.gffPlaybackPlaylistURL(data) else {
+                LoggerService.shared.log("[GFF] Playback route returned HTTP \(status) without a CDN playlist", level: .warning)
+                return nil
+            }
+            return playlist
+        } catch let error as URLError {
+            LoggerService.shared.log("[GFF] Playback request failed: \(error.localizedDescription)", level: .warning)
+            return nil
+        }
+    }
+
+    /// The site is public: one page request finds the player's playback route, so no
     /// browser cookie store (and its Keychain prompt) is ever read.
-    private func resolveGFFMediaInfo(url: String) async -> GFFExtractedMedia? {
+    private func resolveGFFMediaInfo(url: String) async throws -> GFFExtractedMedia? {
         let targetUrl = normalizeURLForYtdlp(url)
         // Mocked runners mean a test host: keep it off the network.
         guard processRunner is DefaultYtdlpProcessRunner, let pageURL = URL(string: targetUrl) else { return nil }
@@ -6327,30 +6461,18 @@ public struct DownloadResult: Sendable {
                 return nil
             }
             html = String(decoding: data, as: UTF8.self)
-        } catch {
+        } catch let error as URLError {
             LoggerService.shared.log("[GFF] Page request failed: \(error.localizedDescription)", level: .warning)
             return nil
         }
 
         guard let media = Self.parseGFFPage(html, pageURL: targetUrl) else {
-            LoggerService.shared.log("[GFF] No player manifest on the page", level: .warning)
+            LoggerService.shared.log("[GFF] No player playback route on the page", level: .warning)
             return nil
         }
 
-        // Hand yt-dlp the CDN playlist the route redirects to: it ends in
-        // .m3u8 and is unsigned, so it stays valid until the download starts.
-        var streamURL = media.streamURL
-        if let manifestURL = URL(string: media.streamURL) {
-            var manifestRequest = URLRequest(url: manifestURL)
-            manifestRequest.timeoutInterval = 15
-            manifestRequest.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-            manifestRequest.setValue(targetUrl, forHTTPHeaderField: "Referer")
-            if let (_, response) = try? await EgressBoundary.session.boundedData(for: manifestRequest),
-               (response as? HTTPURLResponse)?.statusCode == 200,
-               let playlist = Self.acceptedGFFPlaylistURL(response.url) {
-                streamURL = playlist
-            }
-        }
+        guard let playbackURL = URL(string: media.streamURL),
+              let streamURL = try await gffPlaybackPlaylist(route: playbackURL, videoId: nil, referer: targetUrl) else { return nil }
 
         LoggerService.shared.log("[GFF] Successfully extracted stream: \(LoggerService.sanitizeURLForLog(streamURL))", level: .info)
         return GFFExtractedMedia(
@@ -7478,7 +7600,8 @@ public struct DownloadResult: Sendable {
             let targetHost: String
             if host.contains("boyfriendtv.com") {
                 targetHost = "www.boyfriendtv.com"
-            } else if host.contains("boyfriend.tv") {
+            } else if host.contains("boyfriend.tv") || host == "bftv.tv" || host.hasSuffix(".bftv.tv") {
+                // bftv.tv mirrors boyfriend.tv with the same video IDs; one host keeps one code path.
                 targetHost = "www.boyfriend.tv"
             } else {
                 targetHost = host
