@@ -2738,7 +2738,7 @@ final class YtdlpServiceTests: XCTestCase {
         XCTAssertEqual(sources.first?.size, 18237192)
     }
 
-    func testGFFPageParsingReadsPlayerManifest() {
+    func testGFFPageParsingReadsPlaybackRoute() {
         let html = """
         <html><head>
         <title>Marco &amp; Zac | GayForFans</title>
@@ -2746,7 +2746,7 @@ final class YtdlpServiceTests: XCTestCase {
         <meta property="og:image" content="https://cdn.gff.network/v/thumb.jpg"
         </head><body>
         <div class="gff-player" data-gff-player
-             data-manifest="https://gayforfans.com/play/fDFzsQTaPx3/manifest"
+             data-playback="https://gayforfans.com/videos/fDFzsQTaPx3/playback"
              data-track="https://gayforfans.com/videos/fDFzsQTaPx3/play"
              data-duration="1680" tabindex="0">
         <video class="gff-video" poster="https://cdn.gff.network/v/thumb-card.jpg"></video>
@@ -2754,7 +2754,7 @@ final class YtdlpServiceTests: XCTestCase {
         """
         let page = "https://gayforfans.com/video/marco-zac-44ztd"
         let media = YtdlpService.parseGFFPage(html, pageURL: page)
-        XCTAssertEqual(media?.streamURL, "https://gayforfans.com/play/fDFzsQTaPx3/manifest")
+        XCTAssertEqual(media?.streamURL, "https://gayforfans.com/videos/fDFzsQTaPx3/playback")
         XCTAssertEqual(media?.title, "Marco & Zac")
         XCTAssertEqual(media?.thumbnailURL, "https://cdn.gff.network/v/thumb.jpg")
         XCTAssertEqual(media?.duration, 1680)
@@ -2764,15 +2764,17 @@ final class YtdlpServiceTests: XCTestCase {
         XCTAssertNil(YtdlpService.parseGFFPage("<title>Not Found | GayForFans</title>", pageURL: page))
     }
 
-    func testGFFManifestRedirectAcceptsOnlyPublicPlaylists() {
-        let playlist = "https://cdn.gff.network/019e/videos/2026/07/02/clip/index.m3u8"
-        XCTAssertEqual(YtdlpService.acceptedGFFPlaylistURL(URL(string: playlist)), playlist)
-        // Not a playlist: keep the manifest route.
-        XCTAssertNil(YtdlpService.acceptedGFFPlaylistURL(URL(string: "https://gayforfans.com/play/abc/manifest")))
-        // Outside the public network boundary.
-        XCTAssertNil(YtdlpService.acceptedGFFPlaylistURL(URL(string: "http://127.0.0.1/index.m3u8")))
-        XCTAssertNil(YtdlpService.acceptedGFFPlaylistURL(URL(string: "file:///tmp/index.m3u8")))
-        XCTAssertNil(YtdlpService.acceptedGFFPlaylistURL(nil))
+    func testGFFPlaybackAnswerAcceptsOnlyCDNPlaylists() {
+        func answer(_ src: String) -> Data {
+            Data(#"{"src":"\#(src)","expires_in":10800,"chunk_header":true}"#.utf8)
+        }
+        let playlist = "https://cdn.gff.network/p/pjgNtAbC-12_x.m3u8"
+        XCTAssertEqual(YtdlpService.gffPlaybackPlaylistURL(answer(playlist)), playlist)
+        XCTAssertNil(YtdlpService.gffPlaybackPlaylistURL(answer("https://cdn.gff.network/p/abc.ts")), "Not a playlist")
+        XCTAssertNil(YtdlpService.gffPlaybackPlaylistURL(answer("https://evil.example/p/abc.m3u8")), "Off the site's CDN")
+        XCTAssertNil(YtdlpService.gffPlaybackPlaylistURL(answer("http://cdn.gff.network/p/abc.m3u8")), "Not https")
+        XCTAssertNil(YtdlpService.gffPlaybackPlaylistURL(Data("<html>".utf8)))
+        XCTAssertNil(YtdlpService.gffPlaybackPlaylistURL(Data(#"{"error":"x"}"#.utf8)))
     }
 
     func testGFFCDNPlaylistDownloadSkipsBrowserCookies() async throws {
@@ -3634,6 +3636,82 @@ final class YtdlpServiceTests: XCTestCase {
         XCTAssertEqual(resolved.count, 1)
         XCTAssertEqual(resolved.first?.formatId, "HQ", "Default selection on ThisVid metadata must select the HQ source stream over 240p")
         XCTAssertFalse(mediaInfo!.isSelectedFormatFragmented(options: options), "HQ progressive stream must not be treated as fragmented")
+    }
+
+    func testPagePlayerFilesReadsEscapedPropsLargestFirst() throws {
+        let cdn = "https://vcdn03.example.name/key=abc,end=1797781081/video41/1/14/1_d3d5"
+        let html = """
+        <astro-island props="{&quot;urls&quot;:[0,{&quot;hls&quot;:[0,&quot;\(cdn)__TPL_.mp4&quot;],\
+        &quot;mp4&quot;:[1,[[0,&quot;\(cdn)_240.mp4&quot;],[0,&quot;\(cdn)_720.mp4&quot;],[0,&quot;\(cdn)_480.mp4&quot;]]]}],\
+        &quot;preview&quot;:[0,&quot;https://icdn05.example.name/preview/1_ab.mp4&quot;]}"></astro-island>
+        """
+        let page = try XCTUnwrap(URL(string: "https://www.gaymaletube.name/g=some-scene_2142301"))
+        let files = YtdlpService.pagePlayerFiles(html: html, pageURL: page)
+        XCTAssertEqual(files.map(\.stream.url), ["\(cdn)_720.mp4", "\(cdn)_480.mp4", "\(cdn)_240.mp4"])
+        XCTAssertEqual(files.map(\.height), [720, 480, 240])
+        XCTAssertEqual(files.first?.stream.frameURL, page.absoluteString)
+        XCTAssertTrue(YtdlpService.pagePlayerFiles(html: "<html>no player</html>", pageURL: page).isEmpty)
+        let single = "&quot;mp4&quot;:[1,[[0,&quot;https://vcdn03.example.name/key=x,end=1/video17/7/77/39ad.mp4&quot;]]]}]"
+        XCTAssertEqual(YtdlpService.pagePlayerFiles(html: single, pageURL: page).map(\.stream.url),
+                       ["https://vcdn03.example.name/key=x,end=1/video17/7/77/39ad.mp4"])
+        let local = "&quot;mp4&quot;:[1,[[0,&quot;https://127.0.0.1/private_720.mp4&quot;]]]}]"
+        XCTAssertTrue(YtdlpService.pagePlayerFiles(html: local, pageURL: page).isEmpty)
+        XCTAssertNil(YtdlpService.capturedStream(url: "https://localhost/a.m3u8", frameURL: page.absoluteString))
+        XCTAssertEqual(service.playerCaptureSite(for: page.absoluteString)?.source, .pageFiles)
+        XCTAssertEqual(service.playerCaptureSite(for: "https://gayteam.club/x")?.source, .player)
+    }
+
+    func testPageListedFilesHonorResolutionCeiling() async throws {
+        let capturedArgsBox = TestBox<[String]>([])
+        service.processRunner = MockYtdlpProcessRunner(mockDownload: { args in
+            capturedArgsBox.value = args
+            return "[download] Destination: /tmp/test_listed.mp4\n"
+        })
+        let page = "https://www.gaymaletube.name/g=some-scene_2142301"
+        // A CDN outside the site keeps the listed formats instead of resolving again.
+        let file = { (height: Int) in "https://cdn.example.net/key=a,end=1/v_\(height).mp4" }
+        var info = MediaInfo(
+            id: page,
+            title: "Scene",
+            uploader: "GayMaleTube",
+            formats: [720, 480, 240].map {
+                MediaFormat(formatId: "\($0)p", ext: "mp4", resolution: YtdlpService.assumedWidescreenResolution(height: $0), manifestUrl: file($0))
+            },
+            webpageUrl: page,
+            originalUrl: file(720),
+            manifestUrl: file(720)
+        )
+        info.fetchedAt = Date()
+        var options = DownloadOptions.default
+        options.videoResolution = .r480p
+
+        _ = try await service.download(url: page, options: options, mediaInfo: info, onProgress: { _, _, _ in }, onOutput: { _ in })
+
+        let args = capturedArgsBox.value
+        XCTAssertEqual(args.last, file(480))
+        let format = try XCTUnwrap(args.firstIndex(of: "-f"))
+        XCTAssertEqual(args[format + 1], "b/best")
+    }
+
+    func testPageVideoIdSkipsRelatedVideos() {
+        let html = #"""
+        related:[{id:"1792372948760-wieke7l",slug:"other"}],vIndex:162,video:{id:"1792373019594-77ymmbj",slug:"this-scene-yz0sa"}
+        """#
+        XCTAssertEqual(YtdlpService.pageVideoId(html: html), "1792373019594-77ymmbj")
+        XCTAssertNil(YtdlpService.pageVideoId(html: "<html></html>"))
+        XCTAssertEqual(service.playerCaptureSite(for: "https://justthegays.tv/playlists/1/watch/x")?.source, .playbackRoute)
+    }
+
+    func testBoyfriendTVMirrorAndLoginPage() throws {
+        XCTAssertEqual(
+            service.normalizeURLForYtdlp("https://bftv.tv/es/videos/1711852/some-slug/?utm_source=x"),
+            "https://www.boyfriend.tv/videos/1711852/"
+        )
+        let video = try XCTUnwrap(URL(string: "https://www.boyfriend.tv/videos/1702291/hot-pussy-74/?a=1&b=2"))
+        XCTAssertEqual(
+            YtdlpService.boyfriendTVLoginURL(returningTo: video)?.absoluteString,
+            "https://www.boyfriend.tv/login/?fw=https%3A%2F%2Fwww%2Eboyfriend%2Etv%2Fvideos%2F1702291%2Fhot%2Dpussy%2D74%2F%3Fa%3D1%26b%3D2"
+        )
     }
 
     func testBoyfriendTVURLNormalizationAndCanonicalHost() async throws {
