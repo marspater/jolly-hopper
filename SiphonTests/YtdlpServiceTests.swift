@@ -3700,6 +3700,9 @@ final class YtdlpServiceTests: XCTestCase {
         XCTAssertEqual(YtdlpService.pageVideoId(html: html), "1792373019594-77ymmbj")
         XCTAssertNil(YtdlpService.pageVideoId(html: "<html></html>"))
         XCTAssertEqual(service.playerCaptureSite(for: "https://justthegays.tv/playlists/1/watch/x")?.source, .playbackRoute)
+        let page = URL(string: "https://justthegays.tv:8443/playlists/1/watch/x?a=1#t")
+        XCTAssertEqual(page.flatMap { YtdlpService.siteRootURL(of: $0)?.appending(components: "api", "video", "playback") }?.absoluteString,
+                       "https://justthegays.tv:8443/api/video/playback")
     }
 
     func testBoyfriendTVMirrorAndLoginPage() throws {

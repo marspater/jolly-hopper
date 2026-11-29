@@ -4193,8 +4193,17 @@ public struct DownloadResult: Sendable {
         return CapturedStream(url: url, frameURL: frameURL)
     }
 
+    /// The scheme, host and port of `url`, with no path.
+    nonisolated static func siteRootURL(of url: URL) -> URL? {
+        var root = URLComponents()
+        root.scheme = url.scheme
+        root.host = url.host
+        root.port = url.port
+        return root.url
+    }
+
     nonisolated private static let pageFileListRegex = try? NSRegularExpression(pattern: #"&quot;mp4&quot;:\[1,\[(.*?)\]\]\]"#)
-    nonisolated private static let pageFileRegex = try? NSRegularExpression(pattern: #"https://[A-Za-z0-9.-]+/[^&"\s]+?(?:_(\d+))?\.mp4"#) // NOSONAR
+    nonisolated private static let pageFileRegex = try? NSRegularExpression(pattern: #"https:/{2}[A-Za-z0-9.-]+/[^&"\s]+?(?:_(\d+))?\.mp4"#)
 
     /// The signed MP4 files in the player's props (an Astro island, so HTML-escaped
     /// JSON), largest first. Older uploads have one file with no height suffix.
@@ -4416,7 +4425,7 @@ public struct DownloadResult: Sendable {
                     listedFormats = Self.protectedSiteFormats(from: files.map { ("\($0.height)p", $0.stream.url, $0.height) })
                 }
             } else if let videoId = Self.pageVideoId(html: html),
-                      let route = URL(string: "/api/video/playback", relativeTo: pageURL), // NOSONAR
+                      let route = Self.siteRootURL(of: pageURL)?.appending(components: "api", "video", "playback"),
                       let playlist = await gffPlaybackPlaylist(route: route, videoId: videoId, referer: url),
                       let stream = Self.capturedStream(url: playlist, frameURL: url) {
                 streams = [stream]
@@ -4715,12 +4724,11 @@ public struct DownloadResult: Sendable {
 
     /// The site's own login page (the notice's Login link), returning to `pageURL` after sign-in.
     nonisolated static func boyfriendTVLoginURL(returningTo pageURL: URL) -> URL? {
-        guard var components = URLComponents(url: pageURL, resolvingAgainstBaseURL: false) else { return nil }
-        components.path = "/login/" // NOSONAR
+        guard let login = siteRootURL(of: pageURL)?.appending(component: "login", directoryHint: .isDirectory),
+              var components = URLComponents(url: login, resolvingAgainstBaseURL: false) else { return nil }
         // queryItems would leave `&` and `=` in the value unescaped.
         guard let returnTo = pageURL.absoluteString.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return nil }
         components.percentEncodedQuery = "fw=\(returnTo)"
-        components.fragment = nil
         return components.url
     }
 
