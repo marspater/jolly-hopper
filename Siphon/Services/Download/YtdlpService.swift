@@ -1345,7 +1345,7 @@ class YtdlpService: ObservableObject {
 
         if isGFFURL(url) {
             LoggerService.shared.log("Initiating protected-site media info resolution for: \(LoggerService.sanitizeURLForLog(url))", level: .info)
-            if let gffMedia = await resolveGFFMediaInfo(url: url) {
+            if let gffMedia = try await resolveGFFMediaInfo(url: url) {
                 LoggerService.shared.log("Protected-site media successfully extracted: '\(gffMedia.title)' with stream: \(LoggerService.sanitizeURLForLog(gffMedia.streamURL))", level: .info)
                 let quality = gffMedia.quality ?? "720p"
                 let height = Int(quality.replacingOccurrences(of: "p", with: "")) ?? 720
@@ -2072,7 +2072,7 @@ public struct DownloadResult: Sendable {
             ) {
                 (targetURL, customResolvedTitle, customEmbedURL, customThumbnailURL) =
                     (reused.streamURL, reused.title, reused.embedURL, reused.thumbnailURL)
-            } else if let gffMedia = await resolveGFFMediaInfo(url: url) {
+            } else if let gffMedia = try await resolveGFFMediaInfo(url: url) {
                 targetURL = gffMedia.streamURL
                 customResolvedTitle = gffMedia.title
                 customEmbedURL = gffMedia.embedURL
@@ -4426,11 +4426,11 @@ public struct DownloadResult: Sendable {
                 }
             } else if let videoId = Self.pageVideoId(html: html),
                       let route = Self.siteRootURL(of: pageURL)?.appending(components: "api", "video", "playback"),
-                      let playlist = await gffPlaybackPlaylist(route: route, videoId: videoId, referer: url),
+                      let playlist = try await gffPlaybackPlaylist(route: route, videoId: videoId, referer: url),
                       let stream = Self.capturedStream(url: playlist, frameURL: url) {
                 streams = [stream]
             }
-            // The route request swallows its errors; a cancel must not read as "no video".
+            // URLSession reports a cancel as URLError(.cancelled), which reads as "no playlist".
             try Task.checkCancellation()
             capture = BrowserCapture(pageHTML: html, streams: streams)
         } else {
@@ -6409,7 +6409,8 @@ public struct DownloadResult: Sendable {
     /// for Safari's built-in player: a playlist valid for 3 hours whose segments need no
     /// X-Chunk header (hls.js gets a 5-minute one that does). JustTheGays names the video
     /// in the body; GayForFans puts it in the route.
-    private func gffPlaybackPlaylist(route: URL, videoId: String?, referer: String) async -> String? {
+    /// Network failures (URLError) mean no playlist; a cancel propagates.
+    private func gffPlaybackPlaylist(route: URL, videoId: String?, referer: String) async throws -> String? {
         var body: [String: Any] = ["native": true]
         body["videoId"] = videoId
         var request = URLRequest(url: route)
@@ -6432,7 +6433,7 @@ public struct DownloadResult: Sendable {
                 return nil
             }
             return playlist
-        } catch {
+        } catch let error as URLError {
             LoggerService.shared.log("[GFF] Playback request failed: \(error.localizedDescription)", level: .warning)
             return nil
         }
@@ -6440,7 +6441,7 @@ public struct DownloadResult: Sendable {
 
     /// The site is public: one page request finds the player's playback route, so no
     /// browser cookie store (and its Keychain prompt) is ever read.
-    private func resolveGFFMediaInfo(url: String) async -> GFFExtractedMedia? {
+    private func resolveGFFMediaInfo(url: String) async throws -> GFFExtractedMedia? {
         let targetUrl = normalizeURLForYtdlp(url)
         // Mocked runners mean a test host: keep it off the network.
         guard processRunner is DefaultYtdlpProcessRunner, let pageURL = URL(string: targetUrl) else { return nil }
@@ -6460,7 +6461,7 @@ public struct DownloadResult: Sendable {
                 return nil
             }
             html = String(decoding: data, as: UTF8.self)
-        } catch {
+        } catch let error as URLError {
             LoggerService.shared.log("[GFF] Page request failed: \(error.localizedDescription)", level: .warning)
             return nil
         }
@@ -6471,7 +6472,7 @@ public struct DownloadResult: Sendable {
         }
 
         guard let playbackURL = URL(string: media.streamURL),
-              let streamURL = await gffPlaybackPlaylist(route: playbackURL, videoId: nil, referer: targetUrl) else { return nil }
+              let streamURL = try await gffPlaybackPlaylist(route: playbackURL, videoId: nil, referer: targetUrl) else { return nil }
 
         LoggerService.shared.log("[GFF] Successfully extracted stream: \(LoggerService.sanitizeURLForLog(streamURL))", level: .info)
         return GFFExtractedMedia(
