@@ -87,12 +87,34 @@ public final class DownloadHistoryStore {
                     for index in trimmed.indices { trimmed[index].log = "" }
                     encoded = try JSONEncoder().encode(trimmed)
                 }
+                if encoded.count > Self.maxEncodedHistoryBytes {
+                    // Playlists keep every file path, so entries alone can pass the limit.
+                    // Drop the oldest finished ones; writing it oversized would lose every later save.
+                    trimmed = try Self.droppingOldestFinished(trimmed, toFit: Self.maxEncodedHistoryBytes)
+                    encoded = try JSONEncoder().encode(trimmed)
+                    log("Download history still exceeded the limit; dropped the oldest finished entries.", .warning)
+                }
                 log("Download history exceeded the preferences size limit; trimmed old logs.", .warning)
             }
             userDefaults.set(encoded, forKey: historyKey)
         } catch {
             log("Failed to encode download history: \(error.localizedDescription)", .error)
         }
+    }
+
+    /// History is oldest-first. A compact JSON array is its elements plus one
+    /// byte per separator and bracket, so each entry is measured once.
+    static func droppingOldestFinished(_ history: [HistoricDownload], toFit limit: Int) throws -> [HistoricDownload] {
+        let encoder = JSONEncoder()
+        let sizes = try history.map { try encoder.encode($0).count }
+        var total = sizes.reduce(history.count + 1, +)
+        var drop = Set<Int>()
+        for index in history.indices where total > limit
+            && history[index].status != .paused && history[index].status != .fileExists {
+            drop.insert(index)
+            total -= sizes[index] + 1
+        }
+        return history.indices.filter { !drop.contains($0) }.map { history[$0] }
     }
 
     public func addToHistory(_ download: Download, history: inout [HistoricDownload], skipSave: Bool = false) {

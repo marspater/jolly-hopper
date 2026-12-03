@@ -4061,7 +4061,30 @@ final class YtdlpServiceTests: XCTestCase {
         let info = try await service.fetchInfo(url: "https://www.boyfriendtv.com/videos/1710870/test/")
 
         XCTAssertEqual(info.manifestUrl, stream, "A hung page dump must not end the job before WebKit")
-        XCTAssertGreaterThanOrEqual(dumps.value, 2, "Both the page and its mirror must have been tried")
+        XCTAssertEqual(dumps.value, 1, "A stalled transport stalls every dump: later ones are skipped, not each waited out")
+    }
+
+    func testBoyfriendTVStalledTransportWithNoStreamReportsTimeout() async throws {
+        TestState.defaults.set("none", forKey: UserDefaultsKeys.browserForCookies)
+        service.metadataCommandTimeout = 0.3
+        let dumps = TestBox(0)
+        service.processRunner = MockYtdlpProcessRunner(mockCommand: { args in
+            if args.contains("--dump-pages") || args.contains("--dump-json") {
+                dumps.value += 1
+                try await Task.sleep(nanoseconds: 30_000_000_000)
+            }
+            return "{}"
+        })
+        service.boyfriendTVRenderedPageLoader = { _ in "<html><body></body></html>" }
+        service.boyfriendTVRenderedStreamLoader = { _ in nil }
+
+        do {
+            _ = try await service.fetchInfo(url: "https://www.boyfriendtv.com/videos/1710871/test/")
+            XCTFail("Expected a timeout")
+        } catch YtdlpError.downloadFailed(let message) {
+            XCTAssertEqual(message, LanguageService.s("metadata_timed_out"))
+        }
+        XCTAssertEqual(dumps.value, 1, "No generic yt-dlp fallback on the stalled transport")
     }
 
     func testBoyfriendTVLoginPageFallsBackToSignedInWebKitSession() async throws {

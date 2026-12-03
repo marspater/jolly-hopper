@@ -408,8 +408,16 @@ extension DownloadExecutor {
             }
 
             let (resolvedBaseName, candidateKey) = queue.planUniqueOutputPath(for: download)
+            if resolvedBaseName != sanitizedBaseName {
+                // Says which rule renamed it, so an unexpected "(1)" can be traced.
+                let original = folderPath.appendingPathComponent("\(sanitizedBaseName).\(MediaFileRules.resolvedOutputFileExtension(for: options))").path
+                LoggerService.shared.log(
+                    "Output name taken (reserved by another job: \(queue.isPathReserved(original)), path exists: \(FileManager.default.fileExists(atPath: original))); saving as \(resolvedBaseName)",
+                    level: .info
+                )
+            }
             download.resolvedOutputBaseName = resolvedBaseName
-            queue.reserveOutputPath(candidateKey)
+            queue.reserveOutputPath(candidateKey, owner: download.id)
             defer {
                 queue.unreserveOutputPath(candidateKey)
             }
@@ -539,12 +547,12 @@ extension DownloadExecutor {
             download.hasPartialFailure = downloadResult.partialFailure != nil
             download.errorMessage = downloadResult.partialFailure
             download.diagnostics.exitStatus = LanguageService.s(download.hasPartialFailure ? "diag_exit_partial" : "diag_exit_completed")
-            delegate?.executorDidUpdateStatus(for: download, to: download.hasPartialFailure ? .failed : .completed)
-            if !download.hasPartialFailure { download.progress = 1.0 }
-
+            // Before the status update, which prunes the formats this reads.
             if download.diagnostics.resolution == nil, let maxH = download.mediaInfo?.downloadableFormats.compactMap({ $0.parsedHeight }).max() {
                 download.diagnostics.resolution = "\(maxH)p"
             }
+            delegate?.executorDidUpdateStatus(for: download, to: download.hasPartialFailure ? .failed : .completed)
+            if !download.hasPartialFailure { download.progress = 1.0 }
 
             download.mediaInfo = download.mediaInfo?.prunedForCompletion()
             if download.log.count > 2000 {

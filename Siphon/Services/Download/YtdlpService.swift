@@ -2300,9 +2300,8 @@ public struct DownloadResult: Sendable {
             args.append(contentsOf: extraArgs)
         }
 
-        if options.enforcePublicNetworkBoundary, let boundaryProxy = EgressBoundary.proxyURL {
-            args.append(contentsOf: ["--proxy", boundaryProxy])
-        }
+        // The boundary proxy is added at launch by EgressBoundary.applying, ahead of
+        // these user arguments, so a dangling option cannot swallow it.
 
         // Reuse the metadata fetched moments ago instead of extracting again
         // (saves a round of site requests and ~1-2 s). Only for the URL it was
@@ -5130,6 +5129,8 @@ public struct DownloadResult: Sendable {
         var sawForbidden = false
         // A dump that never exits hides what the site answered, so WebKit gets its turn.
         var sawPageDumpStall = false
+        // Unlike sawPageDumpStall, never cleared: a stalled transport stalls every later dump too.
+        var pageDumpTransportStalled = false
         var sawUnauthorized = false
         var webKitChallengeTimedOut = false
 
@@ -5163,6 +5164,10 @@ public struct DownloadResult: Sendable {
         }
 
         func dumpPage(_ args: [String], stage: String) async throws -> String {
+            if pageDumpTransportStalled {
+                sawPageDumpStall = true
+                return ""
+            }
             var didRetry = false
             while true {
                 try Task.checkCancellation()
@@ -5179,6 +5184,7 @@ public struct DownloadResult: Sendable {
                     if case YtdlpError.downloadFailed(let message) = error, message == LanguageService.s("metadata_timed_out") {
                         LoggerService.shared.log("[ProtectedSite] stage=\(stage) result=timeout", level: .debug)
                         sawPageDumpStall = true
+                        pageDumpTransportStalled = true
                         return ""
                     }
                     guard case YtdlpError.commandFailed(let failure) = error else {
@@ -5619,6 +5625,10 @@ public struct DownloadResult: Sendable {
         }
         if sawForbidden {
             throw YtdlpError.downloadFailed(LanguageService.s("ytdlp_err_the_protected_site_denied_access"))
+        }
+        // The generic yt-dlp fallback would stall on the same transport.
+        if pageDumpTransportStalled {
+            throw YtdlpError.downloadFailed(LanguageService.s("metadata_timed_out"))
         }
         LoggerService.shared.log("[ProtectedSite] stage=stream-resolution result=exhausted; falling back to yt-dlp", level: .warning)
         return nil
@@ -8349,7 +8359,9 @@ public struct DownloadResult: Sendable {
         let singleFileSite = playerCaptureSite(for: url) != nil || isGuywhURL(url) || isBestCamURL(url) ||
             parsedHost.contains("abyss") || parsedHost.contains("sssrr.org") ||
             isStarwankURL(url) || isPussyspaceURL(url)
-        if singleFileSite, !args.contains("--downloader"), Self.findAria2cPath() != nil {
+        // Not under the egress boundary: yt-dlp hands aria2c the proxy, credential
+        // included, as `--all-proxy` in its argv, which other processes can read.
+        if singleFileSite, EgressBoundary.proxyURL == nil, !args.contains("--downloader"), Self.findAria2cPath() != nil {
             args.append(contentsOf: [
                 "--downloader", "https:aria2c",
                 "--downloader-args", "aria2c:-s 4 -x 4 -k 1M --min-split-size=1M --summary-interval=1"

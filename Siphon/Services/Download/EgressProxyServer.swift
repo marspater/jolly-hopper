@@ -15,15 +15,51 @@ enum EgressBoundary {
     @TaskLocal static var proxyURL: String?
     @TaskLocal static var ytdlpExecutablePath: String?
 
-    /// `args` with the bound proxy added when they launch yt-dlp without one.
+    /// `args` with the bound proxy added when they launch yt-dlp without one, and
+    /// format selection kept to protocols that honour it.
     static func applying(to args: [String], downloaderPath: String? = nil) -> [String] {
         guard let proxyURL,
               let executable = args.first,
-              (executable == (downloaderPath ?? ytdlpExecutablePath) || URL(fileURLWithPath: executable).lastPathComponent.hasPrefix("yt-dlp")),
-              !args.contains(where: { $0 == "--proxy" || $0.hasPrefix("--proxy=") }) else {
+              (executable == (downloaderPath ?? ytdlpExecutablePath) || URL(fileURLWithPath: executable).lastPathComponent.hasPrefix("yt-dlp")) else {
             return args
         }
-        return [executable, "--proxy", proxyURL] + args.dropFirst()
+        var options = restrictingFormatProtocols(Array(args.dropFirst()))
+        // First, ahead of user arguments: an option left without its value
+        // would otherwise take the proxy (or its config file) as that value.
+        if !options.contains(where: { $0 == "--proxy" || $0.hasPrefix("--proxy=") }) {
+            options.insert(contentsOf: ["--proxy", proxyURL], at: 0)
+        }
+        return [executable] + options
+    }
+
+    /// yt-dlp hands these protocols to rtmpdump or FFmpeg, which ignore `--proxy`
+    /// and would connect straight to whatever host the page names.
+    static let proxiedProtocolFilter = "[protocol!*=rtmp][protocol!*=rtsp][protocol!*=mms]"
+
+    /// Every format selector before `--`, wrapped as a group so the filter
+    /// applies to each alternative and to both halves of a merge.
+    static func restrictingFormatProtocols(_ options: [String]) -> [String] {
+        var result = options
+        var index = 0
+        while index < result.count, result[index] != "--" {
+            let token = result[index]
+            // Some launches pass through here twice.
+            if token.hasSuffix(proxiedProtocolFilter) { index += 1; continue }
+            if token == "-f" || token == "--format" {
+                if index + 1 < result.count, !result[index + 1].hasSuffix(proxiedProtocolFilter) {
+                    result[index + 1] = "(\(result[index + 1]))\(proxiedProtocolFilter)"
+                }
+                index += 2
+                continue
+            }
+            if token.hasPrefix("--format=") {
+                result[index] = "--format=(\(token.dropFirst("--format=".count)))\(proxiedProtocolFilter)"
+            } else if token.hasPrefix("-f"), token.count > 2 {
+                result[index] = "-f(\(token.dropFirst(2)))\(proxiedProtocolFilter)"
+            }
+            index += 1
+        }
+        return result
     }
 
     /// The session for resolver requests: through the bound proxy, else shared.

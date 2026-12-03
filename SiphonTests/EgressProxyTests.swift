@@ -503,6 +503,20 @@ final class EgressProxyTests: XCTestCase {
         XCTAssertTrue(response.hasSuffix(body), "Reverse stream must drain after client EOF")
     }
 
+    func testBoundaryProxyPrecedesDanglingUserOptionAndFormatsSkipUnproxiedProtocols() {
+        let filter = EgressBoundary.proxiedProtocolFilter
+        EgressBoundary.$proxyURL.withValue("http://127.0.0.1:4321") {
+            // A user option missing its value must not swallow the proxy.
+            let args = ["/Library/Siphon/yt-dlp", "-f", "bv*+ba/b", "--add-header", "--", "https://example.com/v"]
+            let routed = EgressBoundary.applying(to: args)
+            XCTAssertEqual(routed, ["/Library/Siphon/yt-dlp", "--proxy", "http://127.0.0.1:4321",
+                                    "-f", "(bv*+ba/b)\(filter)", "--add-header", "--", "https://example.com/v"])
+            XCTAssertEqual(EgressBoundary.applying(to: routed), routed, "Applying twice changes nothing")
+            XCTAssertEqual(EgressBoundary.restrictingFormatProtocols(["--format=b", "-f18", "--", "-f"]),
+                           ["--format=(b)\(filter)", "-f(18)\(filter)", "--", "-f"])
+        }
+    }
+
     func testBoundaryProxyIsAddedOnlyToUnproxiedYtdlpRuns() {
         let ytdlp = ["/Library/Siphon/yt-dlp", "--dump-json", "--", "https://example.com/v"]
         XCTAssertEqual(EgressBoundary.applying(to: ytdlp), ytdlp, "Unbound tasks run unchanged")
