@@ -6,6 +6,17 @@ import SiphonCore
 
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     weak var downloadManager: DownloadManager?
+    /// True when macOS opened the app as a login item ("Start in background" applies only then).
+    @MainActor static private(set) var launchedAsLoginItem = false
+
+    func applicationWillFinishLaunching(_: Notification) {
+        // The launch event is only current here; login items carry keyAELaunchedAsLogInItem.
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        MainActor.assumeIsolated {
+            Self.launchedAsLoginItem = event?.eventID == kAEOpenApplication &&
+                event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = NotificationService.shared
@@ -193,7 +204,7 @@ struct SiphonApp: App {
         guard !hasAppliedBackgroundMode else { return }
         DispatchQueue.main.async {
             hasAppliedBackgroundMode = true
-            if startInBackground, !hasHandledDeepLink {
+            if startInBackground, AppDelegate.launchedAsLoginItem, !hasHandledDeepLink {
                 NSApp.setActivationPolicy(.accessory)
                 for window in NSApp.windows where window.canBecomeMain {
                     window.close()
@@ -232,8 +243,29 @@ struct SiphonApp: App {
         }
     }
 
+    static func confirmCookieFastDownload(host: String, browser: String, languageService: LanguageService) -> Bool {
+        let defaults = UITestLaunchMode.storage
+        var approvedHosts = defaults.stringArray(forKey: UserDefaultsKeys.fastDownloadApprovedHosts) ?? []
+        if approvedHosts.contains(host) { return true }
+        let alert = NSAlert()
+        alert.messageText = String(format: languageService.s("fast_download_cookie_title"), host)
+        alert.informativeText = String(format: languageService.s("fast_download_cookie_body"),
+                                       SupportedBrowser(rawValue: browser)?.displayName ?? browser)
+        alert.addButton(withTitle: languageService.s("download"))
+        alert.addButton(withTitle: languageService.s("cancel"))
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = String(format: languageService.s("fast_download_cookie_always"), host)
+        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        if alert.suppressionButton?.state == .on {
+            approvedHosts.append(host)
+            defaults.set(approvedHosts, forKey: UserDefaultsKeys.fastDownloadApprovedHosts)
+        }
+        return true
+    }
+
+    /// Only the main window: Settings, Debug Log and Add Download keep their own state.
     private func bringMainWindowsForward() {
-        for window in NSApp.windows where window.canBecomeMain {
+        for window in NSApp.windows where window.identifier == NSUserInterfaceItemIdentifier("SiphonMainWindow") {
             if window.isMiniaturized {
                 window.deminiaturize(nil)
             }
@@ -322,7 +354,17 @@ struct SiphonApp: App {
             return userAgent
         }()
 
+        // First, so the Add Download window opened below ends up in front.
+        bringMainWindowsForward()
+
         if isFastDownload {
+            // Any web page can open a fast-download link, so reading browser cookies
+            // for a host needs the user's consent once. Without a browser in the link,
+            // yt-dlp still reads the configured default, so that counts too.
+            if let browser = sanitizedBrowserSource ?? downloadManager.ytdlpService.configuredBrowserCookieSource(),
+               !Self.confirmCookieFastDownload(host: targetURL.host?.lowercased() ?? "", browser: browser, languageService: languageService) {
+                return
+            }
             // Hand the session straight to the job. Going through AppState's shared
             // deep-link state would overwrite the session and external-target marker
             // of an Add Download sheet that is still open.
@@ -348,13 +390,6 @@ struct SiphonApp: App {
             // ContentView observes that flag, and none may exist after the DNS check (window
             // closed meanwhile), which would drop the link and leave the flag stuck at true.
             AddDownloadWindowManager.shared.showAddDownloadWindow(downloadManager: downloadManager, appState: appState, languageService: languageService, updateChecker: updateChecker)
-        }
-
-        for window in NSApp.windows where window.canBecomeMain {
-            if window.isMiniaturized {
-                window.deminiaturize(nil)
-            }
-            window.makeKeyAndOrderFront(nil)
         }
     }
 }

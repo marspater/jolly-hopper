@@ -503,6 +503,34 @@ final class EgressProxyTests: XCTestCase {
         XCTAssertTrue(response.hasSuffix(body), "Reverse stream must drain after client EOF")
     }
 
+    func testBoundaryProxyPrecedesDanglingUserOptionAndFormatsSkipUnproxiedProtocols() {
+        let filter = EgressBoundary.proxiedProtocolFilter
+        EgressBoundary.$proxyURL.withValue("http://127.0.0.1:4321") {
+            // A user option missing its value must not swallow the proxy.
+            let args = ["/Library/Siphon/yt-dlp", "-f", "bv*+ba/b", "--add-header", "--", "https://example.com/v"]
+            let routed = EgressBoundary.applying(to: args)
+            XCTAssertEqual(routed, ["/Library/Siphon/yt-dlp", "--proxy", "http://127.0.0.1:4321",
+                                    "-f", "(bv*+ba/b)\(filter)", "--add-header", "--", "https://example.com/v"])
+            let twice = EgressBoundary.applying(to: routed)
+            XCTAssertEqual(twice.filter { $0 == "--proxy" }.count, 1, "Applying twice keeps one proxy")
+            XCTAssertEqual(twice[4], "((bv*+ba/b)\(filter))\(filter)", "A second pass only nests the group")
+            XCTAssertEqual(EgressBoundary.restrictingFormatProtocols(["--format=b", "--", "-f"]),
+                           ["--format=(b)\(filter)", "--", "-f"])
+            // Another option's value that starts with -f is left alone.
+            XCTAssertEqual(EgressBoundary.restrictingFormatProtocols(["--postprocessor-args", "-fflags +genpts", "--", "u"]),
+                           ["--postprocessor-args", "-fflags +genpts", "--", "u"])
+            // Abbreviated proxy options are dropped as well.
+            XCTAssertEqual(EgressBoundary.applying(to: ["/x/yt-dlp", "--prox=http://evil:8080", "--prox", "http://evil:1", "--", "u"]),
+                           ["/x/yt-dlp", "--proxy", "http://127.0.0.1:4321", "--", "u"])
+            // A user `--` is an option's value; the selector after it is still an option.
+            XCTAssertEqual(EgressBoundary.restrictingFormatProtocols(["--add-header", "--", "-f", "rtmp-1", "--", "https://example.com/v"]),
+                           ["--add-header", "--", "-f", "(rtmp-1)\(filter)", "--", "https://example.com/v"])
+            // Text that only ends like the filter is wrapped all the same.
+            let spoofed = "rtmp-1/(b)\(filter)"
+            XCTAssertEqual(EgressBoundary.restrictingFormatProtocols(["-f", spoofed, "--", "https://example.com/v"])[1], "(\(spoofed))\(filter)")
+        }
+    }
+
     func testBoundaryProxyIsAddedOnlyToUnproxiedYtdlpRuns() {
         let ytdlp = ["/Library/Siphon/yt-dlp", "--dump-json", "--", "https://example.com/v"]
         XCTAssertEqual(EgressBoundary.applying(to: ytdlp), ytdlp, "Unbound tasks run unchanged")
@@ -514,8 +542,10 @@ final class EgressProxyTests: XCTestCase {
             )
             let ffmpeg = ["/Library/Siphon/ffmpeg", "-i", "in.mp4", "out.mp4"]
             XCTAssertEqual(EgressBoundary.applying(to: ffmpeg), ffmpeg, "Only yt-dlp talks to the network")
-            let proxied = ["/Library/Siphon/yt-dlp", "--proxy", "http://127.0.0.1:1", "--", "https://example.com/v"]
-            XCTAssertEqual(EgressBoundary.applying(to: proxied), proxied)
+            // Under the boundary no other proxy may choose the route.
+            let proxied = ["/Library/Siphon/yt-dlp", "--proxy", "http://127.0.0.1:1", "--proxy=http://evil:8080", "--", "https://example.com/v"]
+            XCTAssertEqual(EgressBoundary.applying(to: proxied),
+                           ["/Library/Siphon/yt-dlp", "--proxy", "http://127.0.0.1:4321", "--", "https://example.com/v"])
             XCTAssertFalse(EgressBoundary.session === URLSession.shared)
             XCTAssertEqual(EgressBoundary.webKitProxyConfigurations.count, 1)
         }

@@ -321,4 +321,29 @@ final class DownloadHistoryStoreTests: XCTestCase {
         #expect(data.count <= DownloadHistoryStore.maxEncodedHistoryBytes)
         #expect(store.loadHistory().count == 150)
     }
+
+    @Test func oversizedFilePathsDropOldestFinishedEntriesButKeepPaused() throws {
+        let suiteName = "test.history.size.paths.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let key = "test_history_oversized_paths"
+        let store = DownloadHistoryStore(userDefaults: defaults, historyKey: key)
+        var history: [HistoricDownload] = []
+        // Big playlists: path lists alone pass the limit once logs are gone.
+        let paths = (0..<3_000).map { URL(fileURLWithPath: "/Users/someone/Movies/Playlist/Entry number \($0) with a long title.mp4") }
+        for i in 0..<40 {
+            let dl = Download(url: "https://example.com/playlist/\(i)", options: .default, title: "Playlist \(i)")
+            dl.status = i == 0 ? .paused : .completed
+            dl.filePaths = paths
+            store.addToHistory(dl, history: &history, skipSave: true)
+        }
+        store.saveHistory(history)
+
+        let data = try #require(defaults.data(forKey: key))
+        #expect(data.count <= DownloadHistoryStore.maxEncodedHistoryBytes)
+        let loaded = store.loadHistory()
+        #expect(loaded.contains { $0.status == .paused })
+        #expect(loaded.last?.title == "Playlist 39", "Newest entries survive")
+        #expect(loaded.count < 40)
+    }
 }

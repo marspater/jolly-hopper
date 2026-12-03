@@ -34,8 +34,6 @@ struct ContentView: View {
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var languageService: LanguageService
     @EnvironmentObject var updateChecker: UpdateChecker
-    @State private var showUpdateAlert = false
-    @State private var updateAlertPending = false
     @State private var confirmClearHistory = false
     @Environment(\.openWindow) private var openWindow
     @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
@@ -52,9 +50,9 @@ struct ContentView: View {
     /// The What's New sheet's dismissal handler: runs once the sheet is gone,
     /// when the window can present the update alert held back behind it.
     private func presentPendingUpdateAlert() {
-        guard updateAlertPending else { return }
-        updateAlertPending = false
-        showUpdateAlert = true
+        guard appState.updateAlertPending else { return }
+        appState.updateAlertPending = false
+        appState.showUpdateAlert = true
     }
 
     var body: some View {
@@ -103,9 +101,9 @@ struct ContentView: View {
                             // A window shows one presentation at a time: an alert
                             // raised under the What's New sheet is dropped.
                             if appState.showWhatsNew {
-                                updateAlertPending = true
+                                appState.updateAlertPending = true
                             } else {
-                                showUpdateAlert = true
+                                appState.showUpdateAlert = true
                             }
                         }
                     }
@@ -136,7 +134,7 @@ struct ContentView: View {
         } message: {
             Text(languageService.s("external_link_rejected_body"))
         }
-        .alert(languageService.s("update_available_title"), isPresented: $showUpdateAlert) {
+        .alert(languageService.s("update_available_title"), isPresented: $appState.showUpdateAlert) {
             Button(languageService.s("update_now")) {
                 PreferencesWindowManager.shared.showPreferencesWindow(
                     languageService: languageService,

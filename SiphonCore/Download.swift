@@ -340,10 +340,24 @@ public enum DownloadStatus: String, Codable, Sendable {
     case paused = "paused"
     case fileExists = "file_exists"
 
+    /// Stored values from early builds. Dropping them makes the history repair
+    /// delete those entries for good, paused jobs included.
+    private static let legacyValues: [String: DownloadStatus] = [
+        "Bilgi Alınıyor": .fetching,
+        "Kuyrukta": .queued,
+        "İndiriliyor": .downloading,
+        "İşleniyor": .processing,
+        "Tamamlandı": .completed,
+        "Hata": .failed,
+        "Durduruldu": .stopped,
+        "Duraklatıldı": .paused,
+        "Dosya Mevcut": .fileExists
+    ]
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
         let value = try container.decode(String.self)
-        guard let status = Self(rawValue: value) else {
+        guard let status = Self(rawValue: value) ?? Self.legacyValues[value] else {
             throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unknown DownloadStatus value: \(value)")
         }
         self = status

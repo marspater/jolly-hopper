@@ -2300,9 +2300,8 @@ public struct DownloadResult: Sendable {
             args.append(contentsOf: extraArgs)
         }
 
-        if options.enforcePublicNetworkBoundary, let boundaryProxy = EgressBoundary.proxyURL {
-            args.append(contentsOf: ["--proxy", boundaryProxy])
-        }
+        // The boundary proxy is added at launch by EgressBoundary.applying, ahead of
+        // these user arguments, so a dangling option cannot swallow it.
 
         // Reuse the metadata fetched moments ago instead of extracting again
         // (saves a round of site requests and ~1-2 s). Only for the URL it was
@@ -2396,7 +2395,7 @@ public struct DownloadResult: Sendable {
 
         // A stream on the GayForFans CDN gets that CDN's rules (no impersonation, which it
         // answers with 403) even when a different site's page embedded it.
-        appendSiteSpecificArgs(for: Self.isGFFMediaURL(targetURL) ? targetURL : (customEmbedURL ?? targetURL), options: options, mediaInfo: mediaInfo, rawUserAgent: sucuriCookie == nil ? recuUserAgent : Self.sucuriUserAgent, to: &args)
+        appendSiteSpecificArgs(for: Self.isGFFMediaURL(targetURL) ? targetURL : (customEmbedURL ?? targetURL), options: formatOptions, mediaInfo: formatMediaInfo, rawUserAgent: sucuriCookie == nil ? recuUserAgent : Self.sucuriUserAgent, to: &args)
         // Recu recordings are signed VOD streams; a skipped segment would leave
         // a corrupt recording. Live streams elsewhere may legitimately rotate
         // unavailable fragments, so keep yt-dlp's default behavior there.
@@ -2774,10 +2773,12 @@ public struct DownloadResult: Sendable {
 
         // A successful remux does not prove that fragmented media can be decoded.
         // Custom downloaders can return success after copying encrypted samples.
-        let selectedFormats = mediaInfo?.resolveSelectedFormats(options: options) ?? []
+        // A re-capture replaced the metadata; the HLS retry swapped the target for a playlist.
+        let selectedFormats = formatMediaInfo?.resolveSelectedFormats(options: formatOptions) ?? []
         if URL(string: targetURL)?.pathExtension.lowercased() == "m3u8" ||
            URL(string: targetURL)?.pathExtension.lowercased() == "mpd" ||
-           mediaInfo?.isFragmented == true || selectedFormats.contains(where: \.isFragmented) {
+           formatMediaInfo?.isFragmented == true || selectedFormats.contains(where: \.isFragmented) ||
+           triedStrategies.contains(.hlsPlaylistSavedAsMedia) {
             onOutput("[Siphon Info] \(LanguageService.s("checking_media_integrity"))\n")
             for file in allFileURLs {
                 try await validateDownloadedMedia(mediaFile: file, ffmpegDir: ffmpegDir,
@@ -3475,7 +3476,7 @@ public struct DownloadResult: Sendable {
         return SupportedBrowser.allowedRawValues.contains(browser) ? browser : nil
     }
 
-    private func configuredBrowserCookieSource() -> String? {
+    func configuredBrowserCookieSource() -> String? {
         guard !UITestLaunchMode.isActive else { return nil }
         let raw = userDefaults.string(forKey: UserDefaultsKeys.browserForCookies) ?? "safari"
         guard let browser = Self.validatedBrowserCookieSource(raw) else {
@@ -4418,6 +4419,8 @@ public struct DownloadResult: Sendable {
         } else if site.source != .player {
             let html = await fetchProtectedPageHTML(pageURL: pageURL, targetURL: url, rawCookies: nil, fallbackHost: site.host)
             var streams: [CapturedStream] = []
+            // A blocked, timed-out or unreadable page is not a removed video.
+            var pageFailed = html.isEmpty
             if site.source == .pageFiles {
                 let files = Self.pagePlayerFiles(html: html, pageURL: pageURL)
                 streams = files.map(\.stream)
@@ -4426,13 +4429,19 @@ public struct DownloadResult: Sendable {
                     listedFormats = Self.protectedSiteFormats(from: files.map { ("\($0.height)p", $0.stream.url, $0.height) })
                 }
             } else if let videoId = Self.pageVideoId(html: html),
-                      let route = Self.siteRootURL(of: pageURL)?.appending(components: "api", "video", "playback"),
-                      let playlist = try await gffPlaybackPlaylist(route: route, videoId: videoId, referer: url),
-                      let stream = Self.capturedStream(url: playlist, frameURL: url) {
-                streams = [stream]
+                      let route = Self.siteRootURL(of: pageURL)?.appending(components: "api", "video", "playback") {
+                if let playlist = try await gffPlaybackPlaylist(route: route, videoId: videoId, referer: url),
+                   let stream = Self.capturedStream(url: playlist, frameURL: url) {
+                    streams = [stream]
+                } else {
+                    pageFailed = true
+                }
             }
             // URLSession reports a cancel as URLError(.cancelled), which reads as "no playlist".
             try Task.checkCancellation()
+            if pageFailed && streams.isEmpty {
+                throw YtdlpError.downloadFailed(String(format: LanguageService.s("ytdlp_err_s_page_didn_t_load"), site.name))
+            }
             capture = BrowserCapture(pageHTML: html, streams: streams)
         } else {
             guard processRunner is DefaultYtdlpProcessRunner else { throw YtdlpError.cloudflareBlocked }
@@ -5130,6 +5139,8 @@ public struct DownloadResult: Sendable {
         var sawForbidden = false
         // A dump that never exits hides what the site answered, so WebKit gets its turn.
         var sawPageDumpStall = false
+        // Unlike sawPageDumpStall, never cleared: a stalled transport stalls every later dump too.
+        var pageDumpTransportStalled = false
         var sawUnauthorized = false
         var webKitChallengeTimedOut = false
 
@@ -5163,6 +5174,10 @@ public struct DownloadResult: Sendable {
         }
 
         func dumpPage(_ args: [String], stage: String) async throws -> String {
+            if pageDumpTransportStalled {
+                sawPageDumpStall = true
+                return ""
+            }
             var didRetry = false
             while true {
                 try Task.checkCancellation()
@@ -5179,6 +5194,7 @@ public struct DownloadResult: Sendable {
                     if case YtdlpError.downloadFailed(let message) = error, message == LanguageService.s("metadata_timed_out") {
                         LoggerService.shared.log("[ProtectedSite] stage=\(stage) result=timeout", level: .debug)
                         sawPageDumpStall = true
+                        pageDumpTransportStalled = true
                         return ""
                     }
                     guard case YtdlpError.commandFailed(let failure) = error else {
@@ -5619,6 +5635,10 @@ public struct DownloadResult: Sendable {
         }
         if sawForbidden {
             throw YtdlpError.downloadFailed(LanguageService.s("ytdlp_err_the_protected_site_denied_access"))
+        }
+        // The generic yt-dlp fallback would stall on the same transport.
+        if pageDumpTransportStalled {
+            throw YtdlpError.downloadFailed(LanguageService.s("metadata_timed_out"))
         }
         LoggerService.shared.log("[ProtectedSite] stage=stream-resolution result=exhausted; falling back to yt-dlp", level: .warning)
         return nil
@@ -8349,7 +8369,9 @@ public struct DownloadResult: Sendable {
         let singleFileSite = playerCaptureSite(for: url) != nil || isGuywhURL(url) || isBestCamURL(url) ||
             parsedHost.contains("abyss") || parsedHost.contains("sssrr.org") ||
             isStarwankURL(url) || isPussyspaceURL(url)
-        if singleFileSite, !args.contains("--downloader"), Self.findAria2cPath() != nil {
+        // Not under the egress boundary: yt-dlp hands aria2c the proxy, credential
+        // included, as `--all-proxy` in its argv, which other processes can read.
+        if singleFileSite, EgressBoundary.proxyURL == nil, !args.contains("--downloader"), Self.findAria2cPath() != nil {
             args.append(contentsOf: [
                 "--downloader", "https:aria2c",
                 "--downloader-args", "aria2c:-s 4 -x 4 -k 1M --min-split-size=1M --summary-interval=1"
@@ -8763,8 +8785,11 @@ public struct DownloadResult: Sendable {
 
     /// Drops proxy and executable overrides from user arguments when the public-network
     /// boundary is active, including custom downloader/postprocessor command lines.
+    /// Format choices go too: Siphon's own selector is the one EgressBoundary keeps
+    /// to proxied protocols, and presets or aliases can expand to another `-f`.
     static func removingProxyArguments(_ arguments: [String]) -> [String] {
         removingRestrictedArguments(arguments, options: [
+            "-f", "--format", "-t", "--preset-alias", "--alias",
             "--proxy", "--geo-verification-proxy", "--downloader", "--downloader-args",
             "--external-downloader", "--external-downloader-args", "--config-locations",
             "--exec", "--exec-before-download", "--postprocessor-args", "--ppa",

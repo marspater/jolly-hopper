@@ -15,15 +15,70 @@ enum EgressBoundary {
     @TaskLocal static var proxyURL: String?
     @TaskLocal static var ytdlpExecutablePath: String?
 
-    /// `args` with the bound proxy added when they launch yt-dlp without one.
+    /// `args` routed through the bound proxy, with format selection kept to
+    /// protocols that honour it. Any other `--proxy` is dropped: under the
+    /// boundary, user arguments must not choose the route.
     static func applying(to args: [String], downloaderPath: String? = nil) -> [String] {
         guard let proxyURL,
               let executable = args.first,
-              (executable == (downloaderPath ?? ytdlpExecutablePath) || URL(fileURLWithPath: executable).lastPathComponent.hasPrefix("yt-dlp")),
-              !args.contains(where: { $0 == "--proxy" || $0.hasPrefix("--proxy=") }) else {
+              (executable == (downloaderPath ?? ytdlpExecutablePath) || URL(fileURLWithPath: executable).lastPathComponent.hasPrefix("yt-dlp")) else {
             return args
         }
-        return [executable, "--proxy", proxyURL] + args.dropFirst()
+        var options = restrictingFormatProtocols(Array(args.dropFirst()))
+        let end = optionsEnd(options)
+        var kept: [String] = []
+        var index = 0
+        while index < end {
+            // optparse also accepts abbreviations: `--prox`, `--prox=…`.
+            let name = options[index].prefix { $0 != "=" }
+            if name.count >= 6, "--proxy".hasPrefix(name) {
+                index += options[index].contains("=") ? 1 : 2
+                continue
+            }
+            kept.append(options[index])
+            index += 1
+        }
+        // First, ahead of user arguments: an option left without its value
+        // would otherwise take the proxy (or its config file) as that value.
+        options = ["--proxy", proxyURL] + kept + options[min(end, options.count)...]
+        return [executable] + options
+    }
+
+    /// yt-dlp hands these protocols to rtmpdump or FFmpeg, which ignore `--proxy`
+    /// and would connect straight to whatever host the page names.
+    static let proxiedProtocolFilter = "[protocol!*=rtmp][protocol!*=rtsp][protocol!*=mms]"
+
+    /// Siphon always ends with `-- <url>`. A `--` earlier is a user option's
+    /// value (`--add-header --`), so the options run to the last one.
+    private static func optionsEnd(_ options: [String]) -> Int {
+        options.lastIndex(of: "--") ?? options.count
+    }
+
+    /// Every format selector before the final `--`, wrapped as a group so the
+    /// filter applies to each alternative and to both halves of a merge.
+    /// Always wraps: a second pass only nests the group, while skipping
+    /// "already filtered" text would let `rtmp/(b)[…]` through. Siphon writes
+    /// `-f VALUE` separately; user format options never get here under the
+    /// boundary (YtdlpService.removingProxyArguments drops them, bundled or not).
+    static func restrictingFormatProtocols(_ options: [String]) -> [String] {
+        var result = options
+        let end = optionsEnd(result)
+        var index = 0
+        while index < end {
+            let token = result[index]
+            if token == "-f" || token == "--format" {
+                if index + 1 < end {
+                    result[index + 1] = "(\(result[index + 1]))\(proxiedProtocolFilter)"
+                }
+                index += 2
+                continue
+            }
+            if token.hasPrefix("--format=") {
+                result[index] = "--format=(\(token.dropFirst("--format=".count)))\(proxiedProtocolFilter)"
+            }
+            index += 1
+        }
+        return result
     }
 
     /// The session for resolver requests: through the bound proxy, else shared.

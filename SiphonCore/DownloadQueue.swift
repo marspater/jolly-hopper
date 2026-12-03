@@ -9,6 +9,8 @@ import Foundation
 public final class DownloadQueue {
     public private(set) var reservedDownloadSlots: Set<UUID> = []
     public private(set) var reservedOutputPaths: Set<String> = []
+    /// The job holding each reservation, so a job re-planning never collides with itself.
+    private var reservationOwners: [String: UUID] = [:]
     private let userDefaults: UserDefaults
 
     public var maxConcurrentDownloads: Int {
@@ -155,9 +157,10 @@ public final class DownloadQueue {
 
     /// Other jobs' reservations block a name by the same rule as files on
     /// disk: a video job holding `Movie.mp4` blocks `Movie.mkv`.
-    private func isOutputReserved(baseName: String, in folder: URL, options: DownloadOptions) -> Bool {
+    private func isOutputReserved(baseName: String, in folder: URL, options: DownloadOptions, excluding owner: UUID) -> Bool {
         Self.collisionExtensions(for: options).contains {
-            isPathReserved(folder.appendingPathComponent("\(baseName).\($0)").path)
+            let key = Self.reservationKey(for: folder.appendingPathComponent("\(baseName).\($0)").path)
+            return reservedOutputPaths.contains(key) && reservationOwners[key] != owner
         }
     }
 
@@ -187,7 +190,7 @@ public final class DownloadQueue {
         }
 
         func isUnavailable(_ baseName: String) -> Bool {
-            if isOutputReserved(baseName: baseName, in: folder, options: download.options) { return true }
+            if isOutputReserved(baseName: baseName, in: folder, options: download.options, excluding: download.id) { return true }
             if overwritesOriginal && baseName == originalName { return false }
             let path = folder.appendingPathComponent("\(baseName).\(ext)").path
             return Self.mediaFileCollides(baseName: baseName, options: download.options, existingMediaFileKeys: existingFiles) ||
@@ -211,12 +214,16 @@ public final class DownloadQueue {
         return suffix + 1
     }
 
-    public func reserveOutputPath(_ path: String) {
-        reservedOutputPaths.insert(Self.reservationKey(for: path))
+    public func reserveOutputPath(_ path: String, owner: UUID? = nil) {
+        let key = Self.reservationKey(for: path)
+        reservedOutputPaths.insert(key)
+        reservationOwners[key] = owner
     }
 
     public func unreserveOutputPath(_ path: String) {
-        reservedOutputPaths.remove(Self.reservationKey(for: path))
+        let key = Self.reservationKey(for: path)
+        reservedOutputPaths.remove(key)
+        reservationOwners.removeValue(forKey: key)
     }
 
     public func isPathReserved(_ path: String) -> Bool {
@@ -225,6 +232,7 @@ public final class DownloadQueue {
 
     public func clearReservedOutputPaths() {
         reservedOutputPaths.removeAll()
+        reservationOwners.removeAll()
     }
 
     // MARK: - Reordering Helpers

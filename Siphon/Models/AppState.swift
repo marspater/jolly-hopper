@@ -318,6 +318,10 @@ public final class AppState: ObservableObject {
     /// once per main window: reopening the window must not repeat it.
     var didStartLaunchTasks = false
     @Published var showWhatsNew: Bool = false
+    /// The launch update check outlives the window (background mode closes it at
+    /// launch), so its result lives here for whichever window shows it.
+    @Published var showUpdateAlert = false
+    @Published var updateAlertPending = false
     @Published var whatsNewFeatures: [ReleaseFeature] = []
     @Published var ytdlpUpdateMessage: YtdlpUpdateMessage?
     @Published var externalLinkRejected = false

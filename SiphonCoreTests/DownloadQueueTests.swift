@@ -22,6 +22,26 @@ final class DownloadQueueTests: XCTestCase {
         try await super.tearDown()
     }
 
+    func testJobNeverCollidesWithItsOwnReservation() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        var options = DownloadOptions.default
+        options.saveFolder = folder
+        let job = Download(url: "https://example.com/video", options: options, title: "Clip")
+        let other = Download(url: "https://example.com/other", options: options, title: "Clip")
+        let queue = DownloadQueue(userDefaults: testDefaults)
+
+        let planned = queue.planUniqueOutputPath(for: job)
+        queue.reserveOutputPath(planned.candidatePath, owner: job.id)
+        job.resolvedOutputBaseName = planned.resolvedBaseName
+
+        XCTAssertEqual(queue.planUniqueOutputPath(for: job).resolvedBaseName, "Clip", "Re-planning keeps the job's own name")
+        XCTAssertEqual(queue.planUniqueOutputPath(for: other).resolvedBaseName, "Clip (1)", "Another job still steps around it")
+        queue.unreserveOutputPath(planned.candidatePath)
+        XCTAssertEqual(queue.planUniqueOutputPath(for: other).resolvedBaseName, "Clip")
+    }
+
     func testReservedNamesStaySeparateAcrossRetriesRecoveryAndHistory() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

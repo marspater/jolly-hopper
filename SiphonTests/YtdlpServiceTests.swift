@@ -257,6 +257,8 @@ final class YtdlpServiceTests: XCTestCase {
         XCTAssertEqual(YtdlpService.removingOutputLocationArguments(["--netrc", "--no-mtime"]), ["--netrc", "--no-mtime"])
         XCTAssertEqual(YtdlpService.removingOutputLocationArguments(["--ppa", "-movflags +faststart", "--no-mtime"]), ["--ppa", "-movflags +faststart", "--no-mtime"])
         XCTAssertEqual(YtdlpService.removingProxyArguments(["--ppa", "-movflags +faststart", "--no-mtime"]), ["--no-mtime"])
+        // Under the boundary only Siphon picks the format: bundled, attached, preset and alias forms all go.
+        XCTAssertEqual(YtdlpService.removingProxyArguments(["-qf", "rtmp-1", "--format=b", "-f18", "-t", "mp3", "--prox=http://evil", "--no-mtime"]), ["--no-mtime"])
         XCTAssertEqual(YtdlpService.removingProxyArguments(["--proxy", "--proxy=http://evil", "--downloader-args", "ffmpeg:-http_proxy http://evil", "--external-downloader=aria2c", "--ppa=ffmpeg:-i http://evil", "--ffmpeg-location", "/tmp/unsafe", "--plugin-dirs=/tmp/plugins", "--geo-verification-proxy", "http://evil", "--no-mtime"]), ["--no-mtime"])
         XCTAssertEqual(YtdlpService.parseArgumentStringChecked(#"--header "" 'a\b' "say \"hi\"" path\ with\ spaces \\ "x\y""#).args, ["--header", "", #"a\b"#, #"say "hi""#, "path with spaces", #"\"#, #"x\y"#])
     }
@@ -4061,7 +4063,30 @@ final class YtdlpServiceTests: XCTestCase {
         let info = try await service.fetchInfo(url: "https://www.boyfriendtv.com/videos/1710870/test/")
 
         XCTAssertEqual(info.manifestUrl, stream, "A hung page dump must not end the job before WebKit")
-        XCTAssertGreaterThanOrEqual(dumps.value, 2, "Both the page and its mirror must have been tried")
+        XCTAssertEqual(dumps.value, 1, "A stalled transport stalls every dump: later ones are skipped, not each waited out")
+    }
+
+    func testBoyfriendTVStalledTransportWithNoStreamReportsTimeout() async throws {
+        TestState.defaults.set("none", forKey: UserDefaultsKeys.browserForCookies)
+        service.metadataCommandTimeout = 0.3
+        let dumps = TestBox(0)
+        service.processRunner = MockYtdlpProcessRunner(mockCommand: { args in
+            if args.contains("--dump-pages") || args.contains("--dump-json") {
+                dumps.value += 1
+                try await Task.sleep(nanoseconds: 30_000_000_000)
+            }
+            return "{}"
+        })
+        service.boyfriendTVRenderedPageLoader = { _ in "<html><body></body></html>" }
+        service.boyfriendTVRenderedStreamLoader = { _ in nil }
+
+        do {
+            _ = try await service.fetchInfo(url: "https://www.boyfriendtv.com/videos/1710871/test/")
+            XCTFail("Expected a timeout")
+        } catch YtdlpError.downloadFailed(let message) {
+            XCTAssertEqual(message, LanguageService.s("metadata_timed_out"))
+        }
+        XCTAssertEqual(dumps.value, 1, "No generic yt-dlp fallback on the stalled transport")
     }
 
     func testBoyfriendTVLoginPageFallsBackToSignedInWebKitSession() async throws {
