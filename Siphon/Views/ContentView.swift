@@ -493,66 +493,42 @@ struct HomeView: View {
     @EnvironmentObject var languageService: LanguageService
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: SiphonTheme.spacing20) {
-                // Top Header
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(languageService.s("ready_to_download"))
-                        .font(.siphonHomeTitle)
-                        .foregroundColor(.primary)
+        // Footer sits below the scroll view so short windows never clip it.
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(spacing: SiphonTheme.spacing20) {
+                    // Top Header
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(languageService.s("ready_to_download"))
+                            .font(.siphonHomeTitle)
+                            .foregroundColor(.primary)
 
-                    Text(languageService.s("ready_to_download_subtitle"))
-                        .font(.siphonStandard)
-                        .foregroundColor(.secondary)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, SiphonTheme.spacing24)
-                .padding(.top, SiphonTheme.spacing16)
-
-                // Hero Drop URL Zone
-                HeroDropURLView()
-                    .padding(.horizontal, SiphonTheme.spacing24)
-
-                // Status Bar with Liquid Water & Circular Progress Rings
-                StatusBarView()
-                    .padding(.horizontal, SiphonTheme.spacing24)
-
-                // Recent Downloads Section
-                recentDownloadsSection
-                    .padding(.horizontal, SiphonTheme.spacing24)
-
-                Spacer(minLength: SiphonTheme.spacing12)
-
-                // Footer
-                HStack {
-                    if let version = appState.ytdlpVersion {
-                        HStack(spacing: 5) {
-                            Image(systemName: "terminal.fill")
-                                .font(.system(size: 10, weight: .medium))
-                                .accessibilityHidden(true)
-                            Text("yt-dlp \(version)")
-                                .font(.siphonMetadataMonoMedium)
-                        }
-                        .foregroundColor(.secondary)
-                    }
-
-                    Spacer()
-
-                    HStack(spacing: 4) {
-                        Text(languageService.s("play_videos_your_way"))
-                            .font(.siphonMetadata)
+                        Text(languageService.s("ready_to_download_subtitle"))
+                            .font(.siphonStandard)
                             .foregroundColor(.secondary)
-                        Image(systemName: "heart.fill")
-                            .font(.system(size: 9))
-                            .foregroundColor(SiphonTheme.accentText)
-                            .accessibilityHidden(true)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, SiphonTheme.spacing24)
+                    .padding(.top, SiphonTheme.spacing16)
+
+                    // Hero Drop URL Zone
+                    HeroDropURLView()
+                        .padding(.horizontal, SiphonTheme.spacing24)
+
+                    // Status Bar with Liquid Water & Circular Progress Rings
+                    StatusBarView()
+                        .padding(.horizontal, SiphonTheme.spacing24)
+
+                    // Recent Downloads Section
+                    recentDownloadsSection
+                        .padding(.horizontal, SiphonTheme.spacing24)
                 }
-                .padding(.horizontal, SiphonTheme.spacing24)
-                .padding(.bottom, SiphonTheme.spacing12)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, SiphonTheme.spacing12)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, SiphonTheme.spacing12)
+            .scrollBounceBehavior(.basedOnSize)
+
+            footer
         }
         .background(
             // Runs under the transparent toolbar so the wash fades out on its own
@@ -572,6 +548,35 @@ struct HomeView: View {
             .ignoresSafeArea()
             .allowsHitTesting(false)
         )
+    }
+
+    private var footer: some View {
+        HStack {
+            if let version = appState.ytdlpVersion {
+                HStack(spacing: 5) {
+                    Image(systemName: "terminal.fill")
+                        .font(.system(size: 10, weight: .medium))
+                        .accessibilityHidden(true)
+                    Text("yt-dlp \(version)")
+                        .font(.siphonMetadataMonoMedium)
+                }
+                .foregroundColor(.secondary)
+            }
+
+            Spacer()
+
+            HStack(spacing: 4) {
+                Text(languageService.s("play_videos_your_way"))
+                    .font(.siphonMetadata)
+                    .foregroundColor(.secondary)
+                Image(systemName: "heart.fill")
+                    .font(.system(size: 9))
+                    .foregroundColor(SiphonTheme.accentText)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.horizontal, SiphonTheme.spacing24)
+        .padding(.vertical, SiphonTheme.spacing12)
     }
 
     // MARK: - Recent Downloads Section

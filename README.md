@@ -3,7 +3,8 @@
 A high-performance, native macOS media extractor & downloader powered by `yt-dlp` and `FFmpeg`. Engineered with advanced anti-bot bypass mechanisms for Cloudflare, YouTube, and 1,000+ protected video streaming sites.
 
 <div align="center">
-  <img src="assets/app_screenshot.png?v=4" alt="Siphon main window" width="880" style="border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.3);" />
+  <img src="assets/app_screenshot_dark.png?v=1" alt="Siphon main window in dark mode" width="880" style="border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.3);" />
+  <img src="assets/app_screenshot.png?v=4" alt="Siphon main window in light mode" width="880" style="border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.3);" />
   <p>
     <a href="https://github.com/marspater/jolly-hopper/releases/latest"><img src="https://img.shields.io/badge/version-v5.5.0-6366f1?style=flat&labelColor=18181b&logo=swift&logoColor=white" alt="Version 5.5.0" /></a>
     <a href="https://github.com/marspater/jolly-hopper/releases/latest"><img src="https://img.shields.io/badge/platform-macOS%2015%2B-0284c7?style=flat&labelColor=18181b&logo=apple&logoColor=white" alt="Platform macOS 15+" /></a>
