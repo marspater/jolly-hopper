@@ -4222,9 +4222,10 @@ public struct DownloadResult: Sendable {
             .sorted { $0.height > $1.height }
     }
 
-    nonisolated private static let pageVideoIdRegex = try? NSRegularExpression(pattern: #"video:\{id:"([0-9]+-[a-z0-9]+)""#)
+    nonisolated private static let pageVideoIdRegex = try? NSRegularExpression(pattern: #"video:\{id:"([A-Za-z0-9][A-Za-z0-9_-]{0,199})""#)
 
     /// The id of the page's own video in its SvelteKit data (related videos come first).
+    /// Newer scenes use `<digits>-<hash>`, older ones a plain slug; the playback route takes both.
     nonisolated static func pageVideoId(html: String) -> String? {
         guard let regex = pageVideoIdRegex else { return nil }
         return firstRegexCapture(in: html, regexes: [regex], transform: { $0 })
@@ -5127,6 +5128,8 @@ public struct DownloadResult: Sendable {
         var sawChallenge = false
         var sawLoginPage = false
         var sawForbidden = false
+        // A dump that never exits hides what the site answered, so WebKit gets its turn.
+        var sawPageDumpStall = false
         var sawUnauthorized = false
         var webKitChallengeTimedOut = false
 
@@ -5166,11 +5169,18 @@ public struct DownloadResult: Sendable {
                 let output: String
                 var commandFailed = false
                 do {
-                    output = try await runMetadataCommand(args)
+                    // A page dump takes seconds; a stalled one must leave time for the later stages.
+                    output = try await runMetadataCommand(args, timeout: min(45, metadataCommandTimeout))
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
                     try Task.checkCancellation()
+                    // A stalled transport is one stage's miss, not the job's: HTTP and WebKit still follow.
+                    if case YtdlpError.downloadFailed(let message) = error, message == LanguageService.s("metadata_timed_out") {
+                        LoggerService.shared.log("[ProtectedSite] stage=\(stage) result=timeout", level: .debug)
+                        sawPageDumpStall = true
+                        return ""
+                    }
                     guard case YtdlpError.commandFailed(let failure) = error else {
                         LoggerService.shared.log("[ProtectedSite] stage=\(stage) result=process-failure", level: .debug)
                         throw error
@@ -5366,7 +5376,7 @@ public struct DownloadResult: Sendable {
         // the final network fallback so its post-challenge state is authoritative.
         // If the primary WebKit session itself times out on the challenge, do not
         // repeat the same fingerprint against mirror hosts and embeds.
-        if html.isEmpty, (sawChallenge || sawForbidden || sawLoginPage) {
+        if html.isEmpty, (sawChallenge || sawForbidden || sawLoginPage || sawPageDumpStall) {
             for candidatePage in pageCandidates {
                 let stage = candidatePage == pageURL ? "main-webkit" : "main-webkit-alt"
                 let scopedCookies = rawCookies.flatMap { raw in
@@ -5398,6 +5408,7 @@ public struct DownloadResult: Sendable {
                 sawChallenge = false
                 sawForbidden = false
                 sawUnauthorized = false
+                sawPageDumpStall = false
                 html = rendered
                 resolvedPageURL = candidatePage
                 break
@@ -5555,7 +5566,7 @@ public struct DownloadResult: Sendable {
                     }
                 }
 
-                if streamUrl == nil, !webKitChallengeTimedOut, (sawChallenge || sawForbidden),
+                if streamUrl == nil, !webKitChallengeTimedOut, (sawChallenge || sawForbidden || sawPageDumpStall),
                    let embedPageURL = URL(string: embed) {
                     let scopedCookies = rawCookies.flatMap { raw in
                         Self.shouldForwardBoyfriendTVRawCookies(from: targetUrl, to: embed) ? raw : nil
@@ -5578,6 +5589,7 @@ public struct DownloadResult: Sendable {
                         sawChallenge = false
                         sawForbidden = false
                         sawUnauthorized = false
+                        sawPageDumpStall = false
                         if let extracted = extractStreamURLFromHTML(rendered) {
                             streamUrl = extracted
                             embedUrl = embed
@@ -8462,9 +8474,9 @@ public struct DownloadResult: Sendable {
     /// (Gayteam, BoyfriendTV sign-in) is not a process and keeps its own limits.
     var metadataCommandTimeout: TimeInterval = 120
 
-    private func runMetadataCommand(_ args: [String]) async throws -> String {
+    private func runMetadataCommand(_ args: [String], timeout: TimeInterval? = nil) async throws -> String {
         let runner = processRunner
-        let timeout = metadataCommandTimeout
+        let timeout = timeout ?? metadataCommandTimeout
         struct TimedOut: Error {}
         do {
             return try await withThrowingTaskGroup(of: String.self) { group in

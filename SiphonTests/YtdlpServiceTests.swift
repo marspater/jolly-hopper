@@ -3699,6 +3699,9 @@ final class YtdlpServiceTests: XCTestCase {
         """#
         XCTAssertEqual(YtdlpService.pageVideoId(html: html), "1792373019594-77ymmbj")
         XCTAssertNil(YtdlpService.pageVideoId(html: "<html></html>"))
+        let slug = #"related:[{id:"1792372948760-wieke7l"}],video:{id:"some-scene-title",slug:"some-scene-title-97"}"#
+        XCTAssertEqual(YtdlpService.pageVideoId(html: slug), "some-scene-title")
+        XCTAssertNil(YtdlpService.pageVideoId(html: #"video:{id:"bad\"id"}"#))
         XCTAssertEqual(service.playerCaptureSite(for: "https://justthegays.tv/playlists/1/watch/x")?.source, .playbackRoute)
         let page = URL(string: "https://justthegays.tv:8443/playlists/1/watch/x?a=1#t")
         XCTAssertEqual(page.flatMap { YtdlpService.siteRootURL(of: $0)?.appending(components: "api", "video", "playback") }?.absoluteString,
@@ -4037,6 +4040,28 @@ final class YtdlpServiceTests: XCTestCase {
         XCTAssertEqual(info.manifestUrl, stream)
         XCTAssertEqual(renderedLoads.value.count, 1)
         XCTAssertTrue(renderedLoads.value[0].path.contains("/videos/1710869"))
+    }
+
+    func testBoyfriendTVStalledPageDumpFallsThroughToWebKit() async throws {
+        TestState.defaults.set("none", forKey: UserDefaultsKeys.browserForCookies)
+        service.metadataCommandTimeout = 0.3
+        let stream = "https://cdn.boyfriendtv.com/key=stall/media=hls4A/multi=854x480:v480/2026-12/_TPL_.mp4"
+        let dumps = TestBox(0)
+        service.processRunner = MockYtdlpProcessRunner(mockCommand: { args in
+            if args.contains("--dump-pages") {
+                // No 403 or challenge to go on: every dump just never exits.
+                dumps.value += 1
+                try await Task.sleep(nanoseconds: 30_000_000_000)
+            }
+            return args.contains("--dump-json") ? "{\"id\":\"1710870\",\"title\":\"Stall test\"}" : "{}"
+        })
+        service.boyfriendTVRenderedPageLoader = { _ in "<html><head><title>Stall test | BoyFriendTV</title></head><body></body></html>" }
+        service.boyfriendTVRenderedStreamLoader = { url in url.path.contains("/videos/1710870") ? stream : nil }
+
+        let info = try await service.fetchInfo(url: "https://www.boyfriendtv.com/videos/1710870/test/")
+
+        XCTAssertEqual(info.manifestUrl, stream, "A hung page dump must not end the job before WebKit")
+        XCTAssertGreaterThanOrEqual(dumps.value, 2, "Both the page and its mirror must have been tried")
     }
 
     func testBoyfriendTVLoginPageFallsBackToSignedInWebKitSession() async throws {
