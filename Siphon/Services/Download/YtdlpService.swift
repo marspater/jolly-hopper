@@ -8785,8 +8785,11 @@ public struct DownloadResult: Sendable {
 
     /// Drops proxy and executable overrides from user arguments when the public-network
     /// boundary is active, including custom downloader/postprocessor command lines.
+    /// Format choices go too: Siphon's own selector is the one EgressBoundary keeps
+    /// to proxied protocols, and presets or aliases can expand to another `-f`.
     static func removingProxyArguments(_ arguments: [String]) -> [String] {
         removingRestrictedArguments(arguments, options: [
+            "-f", "--format", "-t", "--preset-alias", "--alias",
             "--proxy", "--geo-verification-proxy", "--downloader", "--downloader-args",
             "--external-downloader", "--external-downloader-args", "--config-locations",
             "--exec", "--exec-before-download", "--postprocessor-args", "--ppa",

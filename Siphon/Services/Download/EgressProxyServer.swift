@@ -29,8 +29,13 @@ enum EgressBoundary {
         var kept: [String] = []
         var index = 0
         while index < end {
-            if options[index] == "--proxy" { index += 2; continue }
-            if !options[index].hasPrefix("--proxy=") { kept.append(options[index]) }
+            // optparse also accepts abbreviations: `--prox`, `--prox=…`.
+            let name = options[index].prefix { $0 != "=" }
+            if name.count >= 6, "--proxy".hasPrefix(name) {
+                index += options[index].contains("=") ? 1 : 2
+                continue
+            }
+            kept.append(options[index])
             index += 1
         }
         // First, ahead of user arguments: an option left without its value
@@ -52,7 +57,9 @@ enum EgressBoundary {
     /// Every format selector before the final `--`, wrapped as a group so the
     /// filter applies to each alternative and to both halves of a merge.
     /// Always wraps: a second pass only nests the group, while skipping
-    /// "already filtered" text would let `rtmp/(b)[…]` through.
+    /// "already filtered" text would let `rtmp/(b)[…]` through. Siphon writes
+    /// `-f VALUE` separately; user format options never get here under the
+    /// boundary (YtdlpService.removingProxyArguments drops them, bundled or not).
     static func restrictingFormatProtocols(_ options: [String]) -> [String] {
         var result = options
         let end = optionsEnd(result)
@@ -68,8 +75,6 @@ enum EgressBoundary {
             }
             if token.hasPrefix("--format=") {
                 result[index] = "--format=(\(token.dropFirst("--format=".count)))\(proxiedProtocolFilter)"
-            } else if token.hasPrefix("-f"), !token.hasPrefix("--"), token.count > 2 {
-                result[index] = "-f(\(token.dropFirst(2)))\(proxiedProtocolFilter)"
             }
             index += 1
         }

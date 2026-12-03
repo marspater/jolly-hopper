@@ -514,8 +514,14 @@ final class EgressProxyTests: XCTestCase {
             let twice = EgressBoundary.applying(to: routed)
             XCTAssertEqual(twice.filter { $0 == "--proxy" }.count, 1, "Applying twice keeps one proxy")
             XCTAssertEqual(twice[4], "((bv*+ba/b)\(filter))\(filter)", "A second pass only nests the group")
-            XCTAssertEqual(EgressBoundary.restrictingFormatProtocols(["--format=b", "-f18", "--", "-f"]),
-                           ["--format=(b)\(filter)", "-f(18)\(filter)", "--", "-f"])
+            XCTAssertEqual(EgressBoundary.restrictingFormatProtocols(["--format=b", "--", "-f"]),
+                           ["--format=(b)\(filter)", "--", "-f"])
+            // Another option's value that starts with -f is left alone.
+            XCTAssertEqual(EgressBoundary.restrictingFormatProtocols(["--postprocessor-args", "-fflags +genpts", "--", "u"]),
+                           ["--postprocessor-args", "-fflags +genpts", "--", "u"])
+            // Abbreviated proxy options are dropped as well.
+            XCTAssertEqual(EgressBoundary.applying(to: ["/x/yt-dlp", "--prox=http://evil:8080", "--prox", "http://evil:1", "--", "u"]),
+                           ["/x/yt-dlp", "--proxy", "http://127.0.0.1:4321", "--", "u"])
             // A user `--` is an option's value; the selector after it is still an option.
             XCTAssertEqual(EgressBoundary.restrictingFormatProtocols(["--add-header", "--", "-f", "rtmp-1", "--", "https://example.com/v"]),
                            ["--add-header", "--", "-f", "(rtmp-1)\(filter)", "--", "https://example.com/v"])

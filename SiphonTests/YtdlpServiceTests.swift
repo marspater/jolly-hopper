@@ -257,6 +257,8 @@ final class YtdlpServiceTests: XCTestCase {
         XCTAssertEqual(YtdlpService.removingOutputLocationArguments(["--netrc", "--no-mtime"]), ["--netrc", "--no-mtime"])
         XCTAssertEqual(YtdlpService.removingOutputLocationArguments(["--ppa", "-movflags +faststart", "--no-mtime"]), ["--ppa", "-movflags +faststart", "--no-mtime"])
         XCTAssertEqual(YtdlpService.removingProxyArguments(["--ppa", "-movflags +faststart", "--no-mtime"]), ["--no-mtime"])
+        // Under the boundary only Siphon picks the format: bundled, attached, preset and alias forms all go.
+        XCTAssertEqual(YtdlpService.removingProxyArguments(["-qf", "rtmp-1", "--format=b", "-f18", "-t", "mp3", "--prox=http://evil", "--no-mtime"]), ["--no-mtime"])
         XCTAssertEqual(YtdlpService.removingProxyArguments(["--proxy", "--proxy=http://evil", "--downloader-args", "ffmpeg:-http_proxy http://evil", "--external-downloader=aria2c", "--ppa=ffmpeg:-i http://evil", "--ffmpeg-location", "/tmp/unsafe", "--plugin-dirs=/tmp/plugins", "--geo-verification-proxy", "http://evil", "--no-mtime"]), ["--no-mtime"])
         XCTAssertEqual(YtdlpService.parseArgumentStringChecked(#"--header "" 'a\b' "say \"hi\"" path\ with\ spaces \\ "x\y""#).args, ["--header", "", #"a\b"#, #"say "hi""#, "path with spaces", #"\"#, #"x\y"#])
     }
