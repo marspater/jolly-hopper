@@ -3,7 +3,7 @@ version: 2.1
 executors:
   node-executor:
     docker:
-      - image: cimg/node:26.13.1
+      - image: cimg/node:26.14.0
     resource_class: medium
 
 jobs:
