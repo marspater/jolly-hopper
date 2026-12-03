@@ -15,8 +15,9 @@ enum EgressBoundary {
     @TaskLocal static var proxyURL: String?
     @TaskLocal static var ytdlpExecutablePath: String?
 
-    /// `args` with the bound proxy added when they launch yt-dlp without one, and
-    /// format selection kept to protocols that honour it.
+    /// `args` routed through the bound proxy, with format selection kept to
+    /// protocols that honour it. Any other `--proxy` is dropped: under the
+    /// boundary, user arguments must not choose the route.
     static func applying(to args: [String], downloaderPath: String? = nil) -> [String] {
         guard let proxyURL,
               let executable = args.first,
@@ -24,11 +25,17 @@ enum EgressBoundary {
             return args
         }
         var options = restrictingFormatProtocols(Array(args.dropFirst()))
+        let end = optionsEnd(options)
+        var kept: [String] = []
+        var index = 0
+        while index < end {
+            if options[index] == "--proxy" { index += 2; continue }
+            if !options[index].hasPrefix("--proxy=") { kept.append(options[index]) }
+            index += 1
+        }
         // First, ahead of user arguments: an option left without its value
         // would otherwise take the proxy (or its config file) as that value.
-        if !options.contains(where: { $0 == "--proxy" || $0.hasPrefix("--proxy=") }) {
-            options.insert(contentsOf: ["--proxy", proxyURL], at: 0)
-        }
+        options = ["--proxy", proxyURL] + kept + options[min(end, options.count)...]
         return [executable] + options
     }
 
@@ -36,17 +43,24 @@ enum EgressBoundary {
     /// and would connect straight to whatever host the page names.
     static let proxiedProtocolFilter = "[protocol!*=rtmp][protocol!*=rtsp][protocol!*=mms]"
 
-    /// Every format selector before `--`, wrapped as a group so the filter
-    /// applies to each alternative and to both halves of a merge.
+    /// Siphon always ends with `-- <url>`. A `--` earlier is a user option's
+    /// value (`--add-header --`), so the options run to the last one.
+    private static func optionsEnd(_ options: [String]) -> Int {
+        options.lastIndex(of: "--") ?? options.count
+    }
+
+    /// Every format selector before the final `--`, wrapped as a group so the
+    /// filter applies to each alternative and to both halves of a merge.
+    /// Always wraps: a second pass only nests the group, while skipping
+    /// "already filtered" text would let `rtmp/(b)[…]` through.
     static func restrictingFormatProtocols(_ options: [String]) -> [String] {
         var result = options
+        let end = optionsEnd(result)
         var index = 0
-        while index < result.count, result[index] != "--" {
+        while index < end {
             let token = result[index]
-            // Some launches pass through here twice.
-            if token.hasSuffix(proxiedProtocolFilter) { index += 1; continue }
             if token == "-f" || token == "--format" {
-                if index + 1 < result.count, !result[index + 1].hasSuffix(proxiedProtocolFilter) {
+                if index + 1 < end {
                     result[index + 1] = "(\(result[index + 1]))\(proxiedProtocolFilter)"
                 }
                 index += 2
@@ -54,7 +68,7 @@ enum EgressBoundary {
             }
             if token.hasPrefix("--format=") {
                 result[index] = "--format=(\(token.dropFirst("--format=".count)))\(proxiedProtocolFilter)"
-            } else if token.hasPrefix("-f"), token.count > 2 {
+            } else if token.hasPrefix("-f"), !token.hasPrefix("--"), token.count > 2 {
                 result[index] = "-f(\(token.dropFirst(2)))\(proxiedProtocolFilter)"
             }
             index += 1

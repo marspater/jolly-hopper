@@ -511,9 +511,17 @@ final class EgressProxyTests: XCTestCase {
             let routed = EgressBoundary.applying(to: args)
             XCTAssertEqual(routed, ["/Library/Siphon/yt-dlp", "--proxy", "http://127.0.0.1:4321",
                                     "-f", "(bv*+ba/b)\(filter)", "--add-header", "--", "https://example.com/v"])
-            XCTAssertEqual(EgressBoundary.applying(to: routed), routed, "Applying twice changes nothing")
+            let twice = EgressBoundary.applying(to: routed)
+            XCTAssertEqual(twice.filter { $0 == "--proxy" }.count, 1, "Applying twice keeps one proxy")
+            XCTAssertEqual(twice[4], "((bv*+ba/b)\(filter))\(filter)", "A second pass only nests the group")
             XCTAssertEqual(EgressBoundary.restrictingFormatProtocols(["--format=b", "-f18", "--", "-f"]),
                            ["--format=(b)\(filter)", "-f(18)\(filter)", "--", "-f"])
+            // A user `--` is an option's value; the selector after it is still an option.
+            XCTAssertEqual(EgressBoundary.restrictingFormatProtocols(["--add-header", "--", "-f", "rtmp-1", "--", "https://example.com/v"]),
+                           ["--add-header", "--", "-f", "(rtmp-1)\(filter)", "--", "https://example.com/v"])
+            // Text that only ends like the filter is wrapped all the same.
+            let spoofed = "rtmp-1/(b)\(filter)"
+            XCTAssertEqual(EgressBoundary.restrictingFormatProtocols(["-f", spoofed, "--", "https://example.com/v"])[1], "(\(spoofed))\(filter)")
         }
     }
 
@@ -528,8 +536,10 @@ final class EgressProxyTests: XCTestCase {
             )
             let ffmpeg = ["/Library/Siphon/ffmpeg", "-i", "in.mp4", "out.mp4"]
             XCTAssertEqual(EgressBoundary.applying(to: ffmpeg), ffmpeg, "Only yt-dlp talks to the network")
-            let proxied = ["/Library/Siphon/yt-dlp", "--proxy", "http://127.0.0.1:1", "--", "https://example.com/v"]
-            XCTAssertEqual(EgressBoundary.applying(to: proxied), proxied)
+            // Under the boundary no other proxy may choose the route.
+            let proxied = ["/Library/Siphon/yt-dlp", "--proxy", "http://127.0.0.1:1", "--proxy=http://evil:8080", "--", "https://example.com/v"]
+            XCTAssertEqual(EgressBoundary.applying(to: proxied),
+                           ["/Library/Siphon/yt-dlp", "--proxy", "http://127.0.0.1:4321", "--", "https://example.com/v"])
             XCTAssertFalse(EgressBoundary.session === URLSession.shared)
             XCTAssertEqual(EgressBoundary.webKitProxyConfigurations.count, 1)
         }
