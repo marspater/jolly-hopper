@@ -11,7 +11,7 @@ public enum UserDefaultsKeys {
     public static let launchAtLogin = "launchAtLogin"
     public static let theme = "theme"
     /// Hosts the user allowed to start one-click downloads that read browser cookies.
-    public static let trustedCookieFastDownloadHosts = "trustedCookieFastDownloadHosts"
+    public static let fastDownloadApprovedHosts = "fastDownloadApprovedHosts"
     public static let maxConcurrentDownloads = "maxConcurrentDownloads"
     public static let embedThumbnail = "embedThumbnail"
     public static let embedMetadata = "embedMetadata"

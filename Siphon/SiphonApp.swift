@@ -245,8 +245,8 @@ struct SiphonApp: App {
 
     static func confirmCookieFastDownload(host: String, browser: String, languageService: LanguageService) -> Bool {
         let defaults = UITestLaunchMode.storage
-        var trusted = defaults.stringArray(forKey: UserDefaultsKeys.trustedCookieFastDownloadHosts) ?? []
-        if trusted.contains(host) { return true }
+        var approvedHosts = defaults.stringArray(forKey: UserDefaultsKeys.fastDownloadApprovedHosts) ?? []
+        if approvedHosts.contains(host) { return true }
         let alert = NSAlert()
         alert.messageText = String(format: languageService.s("fast_download_cookie_title"), host)
         alert.informativeText = String(format: languageService.s("fast_download_cookie_body"),
@@ -257,8 +257,8 @@ struct SiphonApp: App {
         alert.suppressionButton?.title = String(format: languageService.s("fast_download_cookie_always"), host)
         guard alert.runModal() == .alertFirstButtonReturn else { return false }
         if alert.suppressionButton?.state == .on {
-            trusted.append(host)
-            defaults.set(trusted, forKey: UserDefaultsKeys.trustedCookieFastDownloadHosts)
+            approvedHosts.append(host)
+            defaults.set(approvedHosts, forKey: UserDefaultsKeys.fastDownloadApprovedHosts)
         }
         return true
     }
