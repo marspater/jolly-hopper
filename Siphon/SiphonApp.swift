@@ -359,8 +359,9 @@ struct SiphonApp: App {
 
         if isFastDownload {
             // Any web page can open a fast-download link, so reading browser cookies
-            // for a host needs the user's consent once.
-            if let browser = sanitizedBrowserSource,
+            // for a host needs the user's consent once. Without a browser in the link,
+            // yt-dlp still reads the configured default, so that counts too.
+            if let browser = sanitizedBrowserSource ?? downloadManager.ytdlpService.configuredBrowserCookieSource(),
                !Self.confirmCookieFastDownload(host: targetURL.host?.lowercased() ?? "", browser: browser, languageService: languageService) {
                 return
             }

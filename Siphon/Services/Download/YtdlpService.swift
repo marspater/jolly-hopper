@@ -3476,7 +3476,7 @@ public struct DownloadResult: Sendable {
         return SupportedBrowser.allowedRawValues.contains(browser) ? browser : nil
     }
 
-    private func configuredBrowserCookieSource() -> String? {
+    func configuredBrowserCookieSource() -> String? {
         guard !UITestLaunchMode.isActive else { return nil }
         let raw = userDefaults.string(forKey: UserDefaultsKeys.browserForCookies) ?? "safari"
         guard let browser = Self.validatedBrowserCookieSource(raw) else {
