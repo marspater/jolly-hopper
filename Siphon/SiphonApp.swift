@@ -9,7 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     /// True when macOS opened the app as a login item ("Start in background" applies only then).
     @MainActor static private(set) var launchedAsLoginItem = false
 
-    func applicationWillFinishLaunching(_ notification: Notification) {
+    func applicationWillFinishLaunching(_: Notification) {
         // The launch event is only current here; login items carry keyAELaunchedAsLogInItem.
         let event = NSAppleEventManager.shared().currentAppleEvent
         MainActor.assumeIsolated {
