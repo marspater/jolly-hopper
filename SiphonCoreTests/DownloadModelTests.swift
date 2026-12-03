@@ -460,4 +460,11 @@ final class DownloadModelTests: XCTestCase {
         _ = try file(".siphon-tmp-\(UUID().uuidString).mp4", touched: old)
         XCTAssertEqual(ScratchDirectoryPolicy.purgeAbandonedSiblingTemps(in: folder), [], "One sweep per folder per launch")
     }
+
+    func testStatusValuesFromEarlyBuildsStillDecode() throws {
+        let decoder = JSONDecoder()
+        XCTAssertEqual(try decoder.decode(DownloadStatus.self, from: Data(#""Duraklatıldı""#.utf8)), .paused)
+        XCTAssertEqual(try decoder.decode(DownloadStatus.self, from: Data(#""Tamamlandı""#.utf8)), .completed)
+        XCTAssertThrowsError(try decoder.decode(DownloadStatus.self, from: Data(#""nonsense""#.utf8)))
+    }
 }

@@ -45,7 +45,7 @@ struct DownloadListView: View {
     @State private var scrollActivity = ListScrollActivity()
     /// Hosted here, not on the row: a row leaves this list when its status changes,
     /// which would close a sheet the user is still reading.
-    @State private var presentedSheet: DownloadRowSheet?
+    @State private var sheetPresenter = DownloadRowSheetPresenter()
 
     var body: some View {
         Group {
@@ -66,10 +66,10 @@ struct DownloadListView: View {
                     scrollActivity.isScrolling = phase != .idle
                 }
                 .environment(\.listScrollActivity, scrollActivity)
-                .environment(\.presentDownloadRowSheet) { presentedSheet = $0 }
+                .environment(\.downloadRowSheetPresenter, sheetPresenter)
             }
         }
-        .sheet(item: $presentedSheet) { sheet in
+        .sheet(item: $sheetPresenter.sheet) { sheet in
             switch sheet.kind {
             case .log:
                 DownloadLogSheet(download: sheet.download)
@@ -129,7 +129,7 @@ struct DownloadRowView: View {
     /// nil until checked; unknown counts as present so actions don't flicker.
     @State private var primaryFileIsPresent: Bool?
     @Environment(\.listScrollActivity) private var scrollActivity
-    @Environment(\.presentDownloadRowSheet) private var presentDownloadRowSheet
+    @Environment(\.downloadRowSheetPresenter) private var sheetPresenter
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -1286,16 +1286,16 @@ struct FileThumbnailView: View {
     }
 
     private func openLog() {
-        if let present = presentDownloadRowSheet {
-            present(DownloadRowSheet(download: download, kind: .log))
+        if let sheetPresenter {
+            sheetPresenter.sheet = DownloadRowSheet(download: download, kind: .log)
         } else {
             showLog = true
         }
     }
 
     private func openDiagnostics() {
-        if let present = presentDownloadRowSheet {
-            present(DownloadRowSheet(download: download, kind: .diagnostics))
+        if let sheetPresenter {
+            sheetPresenter.sheet = DownloadRowSheet(download: download, kind: .diagnostics)
         } else {
             showDiagnostics = true
         }
@@ -1306,7 +1306,14 @@ struct DownloadRowSheet: Identifiable {
     enum Kind { case log, diagnostics }
     let download: Download
     let kind: Kind
-    var id: String { "\(download.id)-\(kind)" }
+    /// Captured on the main actor: Identifiable's `id` is read from nonisolated code.
+    let id: String
+
+    @MainActor init(download: Download, kind: Kind) {
+        self.download = download
+        self.kind = kind
+        id = "\(download.id)-\(kind)"
+    }
 }
 
 struct DownloadLogSheet: View {
@@ -1449,7 +1456,14 @@ final class ListScrollActivity {
 
 extension EnvironmentValues {
     @Entry var listScrollActivity: ListScrollActivity?
-    @Entry var presentDownloadRowSheet: (@MainActor (DownloadRowSheet) -> Void)?
+    @Entry var downloadRowSheetPresenter: DownloadRowSheetPresenter?
+}
+
+/// One per list, passed by reference: a closure in the environment would
+/// invalidate every row on each update. Rows only write `sheet`.
+@MainActor @Observable
+final class DownloadRowSheetPresenter {
+    var sheet: DownloadRowSheet?
 }
 
 extension Bool? {

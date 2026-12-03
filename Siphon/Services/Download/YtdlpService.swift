@@ -2395,7 +2395,7 @@ public struct DownloadResult: Sendable {
 
         // A stream on the GayForFans CDN gets that CDN's rules (no impersonation, which it
         // answers with 403) even when a different site's page embedded it.
-        appendSiteSpecificArgs(for: Self.isGFFMediaURL(targetURL) ? targetURL : (customEmbedURL ?? targetURL), options: options, mediaInfo: mediaInfo, rawUserAgent: sucuriCookie == nil ? recuUserAgent : Self.sucuriUserAgent, to: &args)
+        appendSiteSpecificArgs(for: Self.isGFFMediaURL(targetURL) ? targetURL : (customEmbedURL ?? targetURL), options: formatOptions, mediaInfo: formatMediaInfo, rawUserAgent: sucuriCookie == nil ? recuUserAgent : Self.sucuriUserAgent, to: &args)
         // Recu recordings are signed VOD streams; a skipped segment would leave
         // a corrupt recording. Live streams elsewhere may legitimately rotate
         // unavailable fragments, so keep yt-dlp's default behavior there.
@@ -2773,10 +2773,12 @@ public struct DownloadResult: Sendable {
 
         // A successful remux does not prove that fragmented media can be decoded.
         // Custom downloaders can return success after copying encrypted samples.
-        let selectedFormats = mediaInfo?.resolveSelectedFormats(options: options) ?? []
+        // A re-capture replaced the metadata; the HLS retry swapped the target for a playlist.
+        let selectedFormats = formatMediaInfo?.resolveSelectedFormats(options: formatOptions) ?? []
         if URL(string: targetURL)?.pathExtension.lowercased() == "m3u8" ||
            URL(string: targetURL)?.pathExtension.lowercased() == "mpd" ||
-           mediaInfo?.isFragmented == true || selectedFormats.contains(where: \.isFragmented) {
+           formatMediaInfo?.isFragmented == true || selectedFormats.contains(where: \.isFragmented) ||
+           triedStrategies.contains(.hlsPlaylistSavedAsMedia) {
             onOutput("[Siphon Info] \(LanguageService.s("checking_media_integrity"))\n")
             for file in allFileURLs {
                 try await validateDownloadedMedia(mediaFile: file, ffmpegDir: ffmpegDir,
@@ -4417,6 +4419,8 @@ public struct DownloadResult: Sendable {
         } else if site.source != .player {
             let html = await fetchProtectedPageHTML(pageURL: pageURL, targetURL: url, rawCookies: nil, fallbackHost: site.host)
             var streams: [CapturedStream] = []
+            // A blocked, timed-out or unreadable page is not a removed video.
+            var pageFailed = html.isEmpty
             if site.source == .pageFiles {
                 let files = Self.pagePlayerFiles(html: html, pageURL: pageURL)
                 streams = files.map(\.stream)
@@ -4425,13 +4429,19 @@ public struct DownloadResult: Sendable {
                     listedFormats = Self.protectedSiteFormats(from: files.map { ("\($0.height)p", $0.stream.url, $0.height) })
                 }
             } else if let videoId = Self.pageVideoId(html: html),
-                      let route = Self.siteRootURL(of: pageURL)?.appending(components: "api", "video", "playback"),
-                      let playlist = try await gffPlaybackPlaylist(route: route, videoId: videoId, referer: url),
-                      let stream = Self.capturedStream(url: playlist, frameURL: url) {
-                streams = [stream]
+                      let route = Self.siteRootURL(of: pageURL)?.appending(components: "api", "video", "playback") {
+                if let playlist = try await gffPlaybackPlaylist(route: route, videoId: videoId, referer: url),
+                   let stream = Self.capturedStream(url: playlist, frameURL: url) {
+                    streams = [stream]
+                } else {
+                    pageFailed = true
+                }
             }
             // URLSession reports a cancel as URLError(.cancelled), which reads as "no playlist".
             try Task.checkCancellation()
+            if pageFailed && streams.isEmpty {
+                throw YtdlpError.downloadFailed(String(format: LanguageService.s("ytdlp_err_s_page_didn_t_load"), site.name))
+            }
             capture = BrowserCapture(pageHTML: html, streams: streams)
         } else {
             guard processRunner is DefaultYtdlpProcessRunner else { throw YtdlpError.cloudflareBlocked }

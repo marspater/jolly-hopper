@@ -39,6 +39,7 @@ extension LanguageService {
         "ytdlp_err_could_not_resolve_this_pussyspace": "Could not resolve this PussySpace video. Verify the video link and retry.",
         "ytdlp_err_pussyspace_denied_access_http_the": "PussySpace denied access (HTTP 403). The video may require browser verification or an active session.",
         "ytdlp_err_youtube_requires_authentication_or_browser": "YouTube requires authentication or browser cookies. Go to Settings > Advanced > Login Source (Cookies) to select your browser.",
+        "ytdlp_err_s_page_didn_t_load": "%@ didn't send its video page. Try again in a moment; if it keeps failing, open the page in your browser first.",
         "ytdlp_err_s_players_didn_t_load": "%@'s players didn't load a video. It may have been removed from every player on the page.",
         "ytdlp_err_none_of_the_videos_s": "None of the videos %@'s players loaded could be downloaded. Retry in a moment.",
         "ytdlp_err_not_found": "yt-dlp not found. Download dependencies in Settings > Advanced.",

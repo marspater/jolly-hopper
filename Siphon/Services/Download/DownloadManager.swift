@@ -290,11 +290,11 @@ class DownloadManager: ObservableObject {
             }
         }
         if !pendingRecoveryJobs.isEmpty {
-            // A same-ID row that is running again or has finished since the
-            // prompt supersedes the interrupted record; offering it again
-            // would re-queue (or discard) finished work.
+            // A same-ID row that is running again or has ended since the prompt
+            // (finished, stopped, failed) supersedes the interrupted record;
+            // offering it again would re-queue work the user already settled.
             var supersededIDs = Set(activeJobs.lazy.map(\.id))
-            supersededIDs.formUnion(downloads.lazy.filter { $0.status == .completed }.map(\.id))
+            supersededIDs.formUnion(Self.settledIDs(in: downloads))
             let remainingPending = pendingRecoveryJobs.filter { !supersededIDs.contains($0.id) }
             activeJobs.append(contentsOf: remainingPending)
         }
@@ -523,8 +523,15 @@ class DownloadManager: ObservableObject {
         processQueue()
     }
 
+    /// Rows the user has settled since a recovery prompt: their records are stale.
+    static func settledIDs(in downloads: [Download]) -> Set<UUID> {
+        Set(downloads.lazy.filter { [.completed, .stopped, .failed].contains($0.status) }.map(\.id))
+    }
+
     func shutdown() {
         isShuttingDown = true
+        // Before the executor cancels anything: jobs this quit cancels stay recoverable.
+        let settledIDs = Self.settledIDs(in: downloads)
         executor.shutdown()
         // Shutdown is terminal for this manager. Queue admission is disabled
         // before reservations are cleared, so cancelled work cannot be replaced
@@ -536,11 +543,9 @@ class DownloadManager: ObservableObject {
         for download in downloads where DownloadExecutor.shouldCleanupTemporaryFiles(for: download.status) {
             DownloadExecutor.cleanupTemporaryFiles(for: download)
         }
-        // A same-ID row that finished since the prompt supersedes its record,
-        // as in persistQueueRecoveryState. Jobs cancelled by this quit stay
-        // recoverable.
-        let completedIDs = Set(downloads.lazy.filter { $0.status == .completed }.map(\.id))
-        let remainingPending = pendingRecoveryJobs.filter { !completedIDs.contains($0.id) }
+        // A same-ID row settled since the prompt supersedes its record, as in
+        // persistQueueRecoveryState.
+        let remainingPending = pendingRecoveryJobs.filter { !settledIDs.contains($0.id) }
         if remainingPending.isEmpty {
             queueRecoveryWriteFailed = !recoveryStore.markCleanShutdown()
         } else {

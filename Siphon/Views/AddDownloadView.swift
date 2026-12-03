@@ -1964,6 +1964,7 @@ struct AddDownloadView: View {
             title: originalFilename
         )
         let (uniqueFilename, _) = downloadManager.planUniqueOutputPath(for: dummyDl)
+        LoggerService.shared.log("Existing file at \(existingFilePath); user chose a new name: \(uniqueFilename)", level: .info)
 
         var finalOptions = options
         finalOptions.customFilename = uniqueFilename
