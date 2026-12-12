@@ -1525,6 +1525,44 @@ final class NotificationServiceTests: XCTestCase {
     }
 
     @MainActor
+    func testStaleSettledRowKeepsRetriedJobRecoveryRecord() {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let storeURL = root.appendingPathComponent("recovery.json")
+        let store = QueueRecoveryStore(fileURL: storeURL)
+        let interrupted = Download(url: "https://example.com/retried", options: .default, title: "Retried Job")
+        interrupted.status = .downloading
+        XCTAssertTrue(store.persist(activeJobs: [interrupted]))
+
+        // History still holds the failure from before the retry that crashed.
+        func makeManagerAtPrompt() -> (DownloadManager, Download) {
+            let manager = DownloadManager.forTesting(recoveryFileURL: storeURL)
+            let stale = Download(url: interrupted.url, options: .default, title: "Retried Job", id: interrupted.id)
+            stale.status = .failed
+            manager.downloads.append(stale)
+            manager.checkQueueRecovery()
+            return (manager, stale)
+        }
+
+        let (manager, _) = makeManagerAtPrompt()
+        manager.persistQueueRecoveryState()
+        XCTAssertEqual(store.loadInterruptedJobs().map(\.id), [interrupted.id])
+        manager.shutdown()
+        XCTAssertEqual(store.loadInterruptedJobs().map(\.id), [interrupted.id])
+
+        // Retried and failed again after the prompt: now the record is stale.
+        let (second, row) = makeManagerAtPrompt()
+        row.status = .queued
+        second.persistQueueRecoveryState()
+        row.status = .failed
+        second.persistQueueRecoveryState()
+        XCTAssertTrue(store.loadInterruptedJobs().isEmpty)
+        second.shutdown()
+    }
+
+    @MainActor
     func testAppDelegateWillTerminateShutsDownManager() {
         let appDelegate = AppDelegate()
         let manager = DownloadManager.forTesting()

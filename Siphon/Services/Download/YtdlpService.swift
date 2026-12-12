@@ -5194,7 +5194,12 @@ public struct DownloadResult: Sendable {
                     if case YtdlpError.downloadFailed(let message) = error, message == LanguageService.s("metadata_timed_out") {
                         LoggerService.shared.log("[ProtectedSite] stage=\(stage) result=timeout", level: .debug)
                         sawPageDumpStall = true
-                        pageDumpTransportStalled = true
+                        // A cookie run can hang on an unanswered Keychain prompt with the network fine.
+                        if let index = args.firstIndex(of: "--cookies-from-browser"), index + 1 < args.count {
+                            recordCookieDenial(browser: args[index + 1], url: args.last ?? targetUrl, errorOutput: message)
+                        } else {
+                            pageDumpTransportStalled = true
+                        }
                         return ""
                     }
                     guard case YtdlpError.commandFailed(let failure) = error else {
@@ -8257,7 +8262,7 @@ public struct DownloadResult: Sendable {
         } else if isThisVid {
             args.append(contentsOf: ["--add-header", "Referer:https://thisvid.com/"])
             args.append(contentsOf: ["--add-header", "Origin:https://thisvid.com"])
-            if Self.findAria2cPath() != nil {
+            if EgressBoundary.proxyURL == nil, Self.findAria2cPath() != nil {
                 args.append(contentsOf: [
                     "--downloader", "aria2c",
                     "--downloader-args", "aria2c:-s 16 -x 16 -k 1M -j 16 --min-split-size=1M --summary-interval=1"
@@ -8266,7 +8271,7 @@ public struct DownloadResult: Sendable {
         } else if isEporner {
             args.append(contentsOf: ["--add-header", "Referer:https://www.eporner.com/"])
             args.append(contentsOf: ["--add-header", "Origin:https://www.eporner.com"])
-            if Self.findAria2cPath() != nil {
+            if EgressBoundary.proxyURL == nil, Self.findAria2cPath() != nil {
                 args.append(contentsOf: [
                     "--downloader", "aria2c",
                     "--downloader-args", "aria2c:-s 16 -x 16 -k 1M -j 16 --min-split-size=1M --summary-interval=1"
@@ -8738,9 +8743,10 @@ public struct DownloadResult: Sendable {
         while index < arguments.endIndex {
             let argument = arguments[index]
             let name = String(argument.prefix { $0 != "=" })
-            // `--netrc` is a real option of its own, not an abbreviation of `--netrc-cmd`.
+            // `--netrc` and `--no-config` are real options of their own, not abbreviations
+            // of `--netrc-cmd` and `--no-config-locations`.
             var restricted = options.contains(name) || options.contains { option in
-                option.hasPrefix("--") && name.count > 2 && name != "--netrc" && option.hasPrefix(name)
+                option.hasPrefix("--") && name.count > 2 && name != "--netrc" && name != "--no-config" && option.hasPrefix(name)
             }
             let takesNextValue = dashValueLongOptions.contains(argument) && index + 1 < arguments.endIndex
             var hasAttachedValue = argument.contains("=")
@@ -8791,7 +8797,7 @@ public struct DownloadResult: Sendable {
         removingRestrictedArguments(arguments, options: [
             "-f", "--format", "-t", "--preset-alias", "--alias",
             "--proxy", "--geo-verification-proxy", "--downloader", "--downloader-args",
-            "--external-downloader", "--external-downloader-args", "--config-locations",
+            "--external-downloader", "--external-downloader-args", "--config-locations", "--no-config-locations",
             "--exec", "--exec-before-download", "--postprocessor-args", "--ppa",
             "--use-postprocessor", "--plugin-dirs", "--js-runtimes", "--remote-components", "--ffmpeg-location"
         ])

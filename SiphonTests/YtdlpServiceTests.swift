@@ -1980,6 +1980,26 @@ final class YtdlpServiceTests: XCTestCase {
         XCTAssertTrue(capturedArgsBox.value.contains("Origin:https://thisvid.com"))
     }
 
+    func testSiteBranchesSkipAria2cUnderTheEgressProxy() async throws {
+        let capturedArgsBox = TestBox<[String]>([])
+        service.processRunner = MockYtdlpProcessRunner(mockDownload: { args in
+            capturedArgsBox.value = args
+            return "[download] Destination: /tmp/test.mp4\n"
+        })
+        var options = DownloadOptions.default
+        options.enforcePublicNetworkBoundary = true
+
+        for url in ["https://thisvid.com/playlist/461301/video/huge-butt5/",
+                    "https://www.eporner.com/video-rS36Amplbu9/jonas-smith-18-02-2025/"] {
+            capturedArgsBox.value = []
+            _ = try await service.download(url: url, options: options, onProgress: { _, _, _ in }, onOutput: { _ in })
+
+            XCTAssertFalse(capturedArgsBox.value.isEmpty, url)
+            // aria2c would get the proxy, credential included, in its argv.
+            XCTAssertFalse(capturedArgsBox.value.contains("aria2c"), url)
+        }
+    }
+
     func testGuywhURLNormalizationAndHeaders() async throws {
         TestState.defaults.set("chrome", forKey: UserDefaultsKeys.browserForCookies)
         let capturedArgsBox = TestBox<[String]>([])
@@ -4087,6 +4107,27 @@ final class YtdlpServiceTests: XCTestCase {
             XCTAssertEqual(message, LanguageService.s("metadata_timed_out"))
         }
         XCTAssertEqual(dumps.value, 1, "No generic yt-dlp fallback on the stalled transport")
+    }
+
+    func testBoyfriendTVStalledCookieDumpStillTriesWithoutCookies() async throws {
+        TestState.defaults.set("firefox", forKey: UserDefaultsKeys.browserForCookies)
+        service.metadataCommandTimeout = 0.3
+        let stream = "https://cdn.boyfriendtv.com/key=prompt/media=hls4A/multi=854x480:v480/2026-12/_TPL_.mp4"
+        let page = "<html><body><script>var playerConfig = {sources: {hlsAuto: \"\(stream)\"}};</script></body></html>"
+        service.processRunner = MockYtdlpProcessRunner(mockCommand: { args in
+            // An unanswered Keychain prompt: only the cookie run never exits.
+            if args.contains("--dump-pages") {
+                if args.contains("--cookies-from-browser") { try await Task.sleep(nanoseconds: 30_000_000_000) }
+                return Data(page.utf8).base64EncodedString()
+            }
+            return args.contains("--dump-json") ? "{\"id\":\"1710872\",\"title\":\"Prompt test\"}" : "{}"
+        })
+        service.boyfriendTVRenderedPageLoader = { _ in "<html><body></body></html>" }
+        service.boyfriendTVRenderedStreamLoader = { _ in nil }
+
+        let info = try await service.fetchInfo(url: "https://www.boyfriendtv.com/videos/1710872/test/")
+
+        XCTAssertEqual(info.manifestUrl, stream)
     }
 
     func testBoyfriendTVLoginPageFallsBackToSignedInWebKitSession() async throws {

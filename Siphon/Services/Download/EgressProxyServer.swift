@@ -17,7 +17,8 @@ enum EgressBoundary {
 
     /// `args` routed through the bound proxy, with format selection kept to
     /// protocols that honour it. Any other `--proxy` is dropped: under the
-    /// boundary, user arguments must not choose the route.
+    /// boundary, user arguments must not choose the route. `--no-config-locations`
+    /// is dropped too: it discards the config file that carries the proxy.
     static func applying(to args: [String], downloaderPath: String? = nil) -> [String] {
         guard let proxyURL,
               let executable = args.first,
@@ -33,6 +34,11 @@ enum EgressBoundary {
             let name = options[index].prefix { $0 != "=" }
             if name.count >= 6, "--proxy".hasPrefix(name) {
                 index += options[index].contains("=") ? 1 : 2
+                continue
+            }
+            // `--no-config-` is the shortest prefix yt-dlp takes for it; `--no-config` keeps the proxy.
+            if name.count >= "--no-config-".count, "--no-config-locations".hasPrefix(name) {
+                index += 1
                 continue
             }
             kept.append(options[index])

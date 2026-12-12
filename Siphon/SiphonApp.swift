@@ -8,17 +8,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     weak var downloadManager: DownloadManager?
     /// True when macOS opened the app as a login item ("Start in background" applies only then).
     @MainActor static private(set) var launchedAsLoginItem = false
+    @MainActor static private var hasFinishedLaunching = false
+    @MainActor static private var launchAction: (() -> Void)?
 
-    func applicationWillFinishLaunching(_: Notification) {
-        // The launch event is only current here; login items carry keyAELaunchedAsLogInItem.
-        let event = NSAppleEventManager.shared().currentAppleEvent
-        MainActor.assumeIsolated {
-            Self.launchedAsLoginItem = event?.eventID == kAEOpenApplication &&
-                event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
-        }
+    /// Runs `action` once `launchedAsLoginItem` is known: the first window can appear before that.
+    @MainActor static func afterLaunch(_ action: @escaping () -> Void) {
+        if hasFinishedLaunching { action() } else { launchAction = action }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // The launch event is current here (not yet in willFinishLaunching); login items carry keyAELaunchedAsLogInItem.
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        Self.launchedAsLoginItem = event?.eventID == kAEOpenApplication &&
+            event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+        Self.hasFinishedLaunching = true
+        Self.launchAction?()
+        Self.launchAction = nil
+
         UNUserNotificationCenter.current().delegate = NotificationService.shared
         NotificationService.shared.setup()
         guard !NotificationService.isRunningTests else { return }
@@ -203,14 +209,16 @@ struct SiphonApp: App {
     private func applyBackgroundModeIfNeeded() {
         guard !hasAppliedBackgroundMode else { return }
         DispatchQueue.main.async {
-            hasAppliedBackgroundMode = true
-            if startInBackground, AppDelegate.launchedAsLoginItem, !hasHandledDeepLink {
-                NSApp.setActivationPolicy(.accessory)
-                for window in NSApp.windows where window.canBecomeMain {
-                    window.close()
+            AppDelegate.afterLaunch {
+                hasAppliedBackgroundMode = true
+                if startInBackground, AppDelegate.launchedAsLoginItem, !hasHandledDeepLink {
+                    NSApp.setActivationPolicy(.accessory)
+                    for window in NSApp.windows where window.canBecomeMain {
+                        window.close()
+                    }
+                } else {
+                    NSApp.setActivationPolicy(.regular)
                 }
-            } else {
-                NSApp.setActivationPolicy(.regular)
             }
         }
     }

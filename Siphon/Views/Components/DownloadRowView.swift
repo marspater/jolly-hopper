@@ -128,6 +128,7 @@ struct DownloadRowView: View {
     @State private var showRawError = false
     /// nil until checked; unknown counts as present so actions don't flicker.
     @State private var primaryFileIsPresent: Bool?
+    @State private var activationCount = 0
     @Environment(\.listScrollActivity) private var scrollActivity
     @Environment(\.downloadRowSheetPresenter) private var sheetPresenter
 
@@ -280,12 +281,20 @@ struct DownloadRowView: View {
             DownloadDiagnosticsView(download: download)
                 .environmentObject(languageService)
         }
-        .task(id: download.primaryFilePath) {
-            primaryFileIsPresent.refreshPresence(of: download)
+        .task(id: FilePresenceCheck(path: download.primaryFilePath, activation: activationCount)) {
+            let path = download.primaryFilePath
+            let present = await FilePresenceCheck.fileIsPresent(at: path)
+            // A late answer must not overwrite a newer check or another file's state.
+            guard !Task.isCancelled, download.primaryFilePath == path else { return }
+            primaryFileIsPresent.storePresence(present)
+        }
+        .onChange(of: download.primaryFilePath) {
+            // Another file: unknown until its check returns.
+            primaryFileIsPresent = nil
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             // Files are usually moved or deleted in Finder, while Siphon is inactive.
-            primaryFileIsPresent.refreshPresence(of: download)
+            activationCount += 1
         }
     }
 
@@ -1470,10 +1479,30 @@ extension Bool? {
     /// Stores the primary file's presence only when it changes what a row
     /// shows: unknown and present look the same, and every state write
     /// re-places all rows of a lazy list.
-    @MainActor mutating func refreshPresence(of download: Download) {
-        let present = download.primaryFileExistsOnDisk
+    mutating func storePresence(_ present: Bool?) {
         if (present == false) != (self == false) {
             self = present
+        }
+    }
+}
+
+/// What a row's presence check depends on; a change cancels the check in flight.
+struct FilePresenceCheck: Equatable {
+    var path: URL?
+    var activation = 0
+
+    /// Off the main thread: on an unreachable network share this blocks until
+    /// the mount times out. GCD rather than a detached task, so a hung share
+    /// cannot exhaust the cooperative pool.
+    static func fileIsPresent(
+        at path: URL?,
+        probe: @escaping @Sendable (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) async -> Bool? {
+        guard let path else { return nil }
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: probe(path.path))
+            }
         }
     }
 }
