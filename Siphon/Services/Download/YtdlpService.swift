@@ -15,7 +15,7 @@ struct DependencyChecksums {
     /// The fork repository is private, so its `yt-dlp_macos` is mirrored to a
     /// public `ytdlp-<version>` prerelease of this repository. To bump, mirror
     /// the new fork asset there and change version, URL and SHA-256 together.
-    static let ytdlpVersion = "2026.11.23.1"
+    static let ytdlpVersion = "2026.11.23.2"
 
     static func ytdlpBuildURL(version: String = ytdlpVersion) -> URL {
         var components = URLComponents()
@@ -25,7 +25,7 @@ struct DependencyChecksums {
         return site.appending(components: "marspater", "jolly-hopper", "releases", "download", "ytdlp-\(version)", "yt-dlp_macos")
     }
     static let ytdlpURL = ytdlpBuildURL()
-    static let ytdlpExecutableSHA256 = "3fcb75fcd80b79eb891e632e5f23bf530c77f85f35bbd3ba5ab8adc2e4dacbc6"
+    static let ytdlpExecutableSHA256 = "054fa2dd791a34c521b0a897d3261a2138320623c1a7ed1380a896ff6a4b7a4b"
 
     /// FFmpeg/FFprobe 9.1 release builds by Martin Riedl (ffmpeg.martin-riedl.de),
     /// static, GPL, signed with Developer ID KU3N25YGLU. Versioned URLs never
