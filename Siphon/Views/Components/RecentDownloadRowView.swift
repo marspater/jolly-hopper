@@ -14,6 +14,7 @@ struct RecentDownloadRowView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var isHovered: Bool = false
     @State private var primaryFileIsPresent: Bool?
+    @State private var activationCount = 0
 
     init(download: Download) {
         self.download = download
@@ -66,11 +67,19 @@ struct RecentDownloadRowView: View {
             )
         )
         .siphonCardHover(isHovered: isHovered, tint: activeTint ?? .clear)
-        .task(id: download.primaryFilePath) {
-            primaryFileIsPresent.refreshPresence(of: download)
+        .task(id: FilePresenceCheck(path: download.primaryFilePath, activation: activationCount)) {
+            let path = download.primaryFilePath
+            let present = await FilePresenceCheck.fileIsPresent(at: path)
+            // A late answer must not overwrite a newer check or another file's state.
+            guard !Task.isCancelled, download.primaryFilePath == path else { return }
+            primaryFileIsPresent.storePresence(present)
+        }
+        .onChange(of: download.primaryFilePath) {
+            // Another file: unknown until its check returns.
+            primaryFileIsPresent = nil
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            primaryFileIsPresent.refreshPresence(of: download)
+            activationCount += 1
         }
         .onHover { hovering in
             withAnimation(SiphonAnimation.hoverSpring) {

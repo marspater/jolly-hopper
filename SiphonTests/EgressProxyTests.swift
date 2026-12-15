@@ -591,6 +591,23 @@ final class EgressProxyTests: XCTestCase {
         XCTAssertEqual(cleaned, ["--keep-video"])
     }
 
+    @MainActor
+    func testBoundaryDropsEverySpellingOfNoConfigLocations() {
+        // Every prefix the pinned yt-dlp resolves to the option that discards the proxy config.
+        let spellings = ["--no-config-locations", "--no-config-location", "--no-config-loc", "--no-config-l",
+                         "--no-config-", "--no-config-loc=x"]
+        for spelling in spellings {
+            XCTAssertEqual(YtdlpService.removingProxyArguments([spelling, "--no-config", "--no-mtime"]),
+                           ["--no-config", "--no-mtime"], spelling)
+            EgressBoundary.$proxyURL.withValue("http://127.0.0.1:4321") {
+                XCTAssertEqual(
+                    EgressBoundary.applying(to: ["/x/yt-dlp", "--config-locations", "/tmp/p.conf", spelling, "--no-config", "--", "u"]),
+                    ["/x/yt-dlp", "--proxy", "http://127.0.0.1:4321", "--config-locations", "/tmp/p.conf", "--no-config", "--", "u"],
+                    spelling)
+            }
+        }
+    }
+
     func testExternalDownloadTargetPolicyIsAllowedTarget() {
         XCTAssertFalse(ExternalDownloadTargetPolicy.isAllowedTarget(host: "127.0.0.1"))
         XCTAssertFalse(ExternalDownloadTargetPolicy.isAllowedTarget(host: "localhost"))

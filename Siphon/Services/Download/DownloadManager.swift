@@ -23,6 +23,9 @@ class DownloadManager: ObservableObject {
     @Published var recoverableJobsCount: Int = 0
     @Published private(set) var queueRecoveryWriteFailed = false
     var pendingRecoveryJobs: [Download] = []
+    /// Rows already settled when the recovery prompt appeared, such as a stopped or
+    /// failed history row of a job that was being retried. They don't supersede its record.
+    private var settledBeforePrompt: Set<UUID> = []
     private var executor: DownloadExecutor!
     private var cancellables = Set<AnyCancellable>()
     private var isShuttingDown = false
@@ -223,6 +226,8 @@ class DownloadManager: ObservableObject {
         let interrupted = recoveryStore.loadInterruptedJobs()
         guard !interrupted.isEmpty else { return }
         pendingRecoveryJobs = interrupted
+        // Completed rows are not included: finished work is never offered again.
+        settledBeforePrompt = Set(downloads.lazy.filter { $0.status == .stopped || $0.status == .failed }.map(\.id))
         recoverableJobsCount = interrupted.count
         showQueueRecoveryAlert = true
     }
@@ -230,6 +235,7 @@ class DownloadManager: ObservableObject {
     func recoverInterruptedJobs() {
         let jobsToRecover = pendingRecoveryJobs
         pendingRecoveryJobs.removeAll()
+        settledBeforePrompt.removeAll()
         recoverableJobsCount = 0
         showQueueRecoveryAlert = false
 
@@ -259,6 +265,7 @@ class DownloadManager: ObservableObject {
         let jobsToDiscard = pendingRecoveryJobs
         let discardedIDs = Set(jobsToDiscard.lazy.map(\.id))
         pendingRecoveryJobs.removeAll()
+        settledBeforePrompt.removeAll()
         recoverableJobsCount = 0
         showQueueRecoveryAlert = false
 
@@ -294,7 +301,9 @@ class DownloadManager: ObservableObject {
             // (finished, stopped, failed) supersedes the interrupted record;
             // offering it again would re-queue work the user already settled.
             var supersededIDs = Set(activeJobs.lazy.map(\.id))
-            supersededIDs.formUnion(Self.settledIDs(in: downloads))
+            // A row that runs again is no longer the stale one: its next outcome counts.
+            settledBeforePrompt.subtract(supersededIDs)
+            supersededIDs.formUnion(Self.settledIDs(in: downloads).subtracting(settledBeforePrompt))
             let remainingPending = pendingRecoveryJobs.filter { !supersededIDs.contains($0.id) }
             activeJobs.append(contentsOf: remainingPending)
         }
@@ -531,7 +540,7 @@ class DownloadManager: ObservableObject {
     func shutdown() {
         isShuttingDown = true
         // Before the executor cancels anything: jobs this quit cancels stay recoverable.
-        let settledIDs = Self.settledIDs(in: downloads)
+        let settledIDs = Self.settledIDs(in: downloads).subtracting(settledBeforePrompt)
         executor.shutdown()
         // Shutdown is terminal for this manager. Queue admission is disabled
         // before reservations are cleared, so cancelled work cannot be replaced

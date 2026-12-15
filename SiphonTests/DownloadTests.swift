@@ -9,7 +9,7 @@ final class DownloadTests: XCTestCase {
             id: "x", title: "DRM only", formats: [MediaFormat(formatId: "drm", ext: "mp4", hasDRM: .protected)])))
     }
 
-    func testRowFilePresenceStoresOnlyChangesARowShows() throws {
+    func testRowFilePresenceStoresOnlyChangesARowShows() async throws {
         let download = Download(url: "https://example.com/v", options: .default, title: "V")
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("presence_\(UUID().uuidString).mp4")
         download.filePaths = [file]
@@ -18,16 +18,23 @@ final class DownloadTests: XCTestCase {
 
         // Unknown and present look the same, so a present file writes nothing.
         var shown: Bool?
-        shown.refreshPresence(of: download)
+        shown.storePresence(await FilePresenceCheck.fileIsPresent(at: download.primaryFilePath))
         XCTAssertNil(shown)
 
         try FileManager.default.removeItem(at: file)
-        shown.refreshPresence(of: download)
+        shown.storePresence(await FilePresenceCheck.fileIsPresent(at: download.primaryFilePath))
         XCTAssertEqual(shown, false)
 
         try Data([0]).write(to: file)
-        shown.refreshPresence(of: download)
+        shown.storePresence(await FilePresenceCheck.fileIsPresent(at: download.primaryFilePath))
         XCTAssertEqual(shown, true)
+    }
+
+    func testRowFilePresenceCheckRunsOffTheMainThread() async {
+        let present = await FilePresenceCheck.fileIsPresent(at: URL(fileURLWithPath: "/v.mp4")) { _ in
+            !Thread.isMainThread
+        }
+        XCTAssertEqual(present, true)
     }
 
     func testFormatSubtitleVideoAndAudioScenarios() {
