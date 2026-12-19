@@ -3681,6 +3681,10 @@ final class YtdlpServiceTests: XCTestCase {
         // A page with no file list falls back to the HLS template, which the CDN serves as the master playlist.
         let hlsOnly = "&quot;urls&quot;:[0,{&quot;hls&quot;:[0,&quot;\(cdn)__TPL_.mp4&quot;]}]"
         XCTAssertEqual(YtdlpService.pagePlayerFiles(html: hlsOnly, pageURL: page).map(\.stream.url), ["\(cdn)__TPL_.mp4"])
+        // The CDN shards by hash suffix; a hash ending in "ad" is not an ad.
+        let sharded = "https://vcdn03.example.name/key=k,end=1/video151/a/ad/9c8b2148ad__TPL_.mp4"
+        let shardedPage = "&quot;urls&quot;:[0,{&quot;hls&quot;:[0,&quot;\(sharded)&quot;]}]"
+        XCTAssertEqual(YtdlpService.pagePlayerFiles(html: shardedPage, pageURL: page).map(\.stream.url), [sharded])
         XCTAssertEqual(YtdlpService.pagePlayerFiles(html: hlsOnly, pageURL: page).map(\.height), [0])
         let localHLS = "&quot;urls&quot;:[0,{&quot;hls&quot;:[0,&quot;https://127.0.0.1/key=x/__TPL_.mp4&quot;]}]"
         XCTAssertTrue(YtdlpService.pagePlayerFiles(html: localHLS, pageURL: page).isEmpty)

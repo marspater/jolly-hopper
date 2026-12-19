@@ -4177,7 +4177,9 @@ public struct DownloadResult: Sendable {
 
     /// Page scripts report these, so only plain http(s) URLs pass. Ads are dropped
     /// by name here and, like previews, by duration when the stream is probed.
-    nonisolated static func capturedStream(url: String, frameURL: String) -> CapturedStream? {
+    /// `filterAds` drops preroll-looking URLs a WebKit player loaded. A page's own player
+    /// props skip it: their CDN shards by hash suffix, so a path can contain `/ad/`.
+    nonisolated static func capturedStream(url: String, frameURL: String, filterAds: Bool = true) -> CapturedStream? {
         guard url.count < 4096,
               let stream = URL(string: url),
               let frame = URL(string: frameURL),
@@ -4191,7 +4193,7 @@ public struct DownloadResult: Sendable {
             return nil
         }
         let lower = url.lowercased()
-        guard !["/vast", "preroll", "/ads/", "/ad/"].contains(where: { lower.contains($0) }) else { return nil } // NOSONAR
+        guard !filterAds || !["/vast", "preroll", "/ads/", "/ad/"].contains(where: { lower.contains($0) }) else { return nil } // NOSONAR
         return CapturedStream(url: url, frameURL: frameURL)
     }
 
@@ -4217,14 +4219,14 @@ public struct DownloadResult: Sendable {
               let list = firstRegexCapture(in: html, regexes: [listRegex], transform: { $0 }) else {
             guard let hlsRegex = pageHLSRegex,
                   let hls = firstRegexCapture(in: html, regexes: [hlsRegex], transform: { $0 }),
-                  let stream = capturedStream(url: hls, frameURL: pageURL.absoluteString) else { return [] }
+                  let stream = capturedStream(url: hls, frameURL: pageURL.absoluteString, filterAds: false) else { return [] }
             return [(0, stream)]
         }
         let range = NSRange(list.startIndex..., in: list)
         return fileRegex.matches(in: list, range: range)
             .compactMap { match -> (height: Int, stream: CapturedStream)? in
                 guard let urlRange = Range(match.range, in: list),
-                      let stream = capturedStream(url: String(list[urlRange]), frameURL: pageURL.absoluteString) else { return nil }
+                      let stream = capturedStream(url: String(list[urlRange]), frameURL: pageURL.absoluteString, filterAds: false) else { return nil }
                 let height = Range(match.range(at: 1), in: list).flatMap { Int(list[$0]) } ?? 0
                 return (height, stream)
             }
