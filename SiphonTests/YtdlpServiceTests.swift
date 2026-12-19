@@ -3678,6 +3678,13 @@ final class YtdlpServiceTests: XCTestCase {
                        ["https://vcdn03.example.name/key=x,end=1/video17/7/77/39ad.mp4"])
         let local = "&quot;mp4&quot;:[1,[[0,&quot;https://127.0.0.1/private_720.mp4&quot;]]]}]"
         XCTAssertTrue(YtdlpService.pagePlayerFiles(html: local, pageURL: page).isEmpty)
+        // A page with no file list falls back to the HLS template, which the CDN serves as the master playlist.
+        let hlsOnly = "&quot;urls&quot;:[0,{&quot;hls&quot;:[0,&quot;\(cdn)__TPL_.mp4&quot;]}]"
+        XCTAssertEqual(YtdlpService.pagePlayerFiles(html: hlsOnly, pageURL: page).map(\.stream.url), ["\(cdn)__TPL_.mp4"])
+        XCTAssertEqual(YtdlpService.pagePlayerFiles(html: hlsOnly, pageURL: page).map(\.height), [0])
+        let localHLS = "&quot;urls&quot;:[0,{&quot;hls&quot;:[0,&quot;https://127.0.0.1/key=x/__TPL_.mp4&quot;]}]"
+        XCTAssertTrue(YtdlpService.pagePlayerFiles(html: localHLS, pageURL: page).isEmpty)
+        XCTAssertEqual(service.playerCaptureSite(for: "https://www.ice-gay.com/1/scene/")?.source, .pageFiles)
         XCTAssertNil(YtdlpService.capturedStream(url: "https://localhost/a.m3u8", frameURL: page.absoluteString))
         XCTAssertEqual(service.playerCaptureSite(for: page.absoluteString)?.source, .pageFiles)
         XCTAssertEqual(service.playerCaptureSite(for: "https://gayteam.club/x")?.source, .player)
