@@ -1,6 +1,6 @@
 # Siphon Companion Service
 
-A lightweight, zero-dependency Node.js companion service designed for Render preview deployments and autonomous Jules repair workflows.
+A lightweight, zero-dependency Node.js companion service designed for Render preview deployments and autonomous repair workflows.
 
 ## Render Configuration
 

@@ -7,7 +7,7 @@ Repo-only rules. General workflow and hard rules reach every thread from my pers
 Two modes, never interchangeable:
 
 - **Interactive local** (Antigravity, Claude Code, Codex, anything in my checkout): real workspace, so preserve uncommitted work unless I authorize the exact destructive action — no `git reset --hard`, `git clean -fdx` or discarding `git checkout`/`switch` here. Read [.agents/rules/jolly-hopper-local.md](.agents/rules/jolly-hopper-local.md) first; clients do not auto-load it. Local guidance lives in `.agents/rules/`.
-- **Jules:** headless disposable batch runner, reset between tasks. Bootstrap, orchestration, PR workflow and journals live in `.jules/AGENTS.md` and `.jules/*.md`, inside an identified Jules environment only; never infer a clean workspace from this file.
+- **Headless sandbox** (cloud or container Linux, no one watching): disposable only when whatever runs it says so. Never infer a clean workspace from this file.
 
 Before editing locally:
 
