@@ -2,13 +2,13 @@
 
 These rules apply to **all interactive-local agents**, including Antigravity, Claude Code, and Codex. Treat the current workspace as user-owned, non-disposable, and potentially full of uncommitted work.
 
-Read [AGENTS.md](../../AGENTS.md) for repository-wide architecture, security, localization, and validation requirements. This file adds local-workspace guidance; Jules-only rules do not apply here.
+Read [AGENTS.md](../../AGENTS.md) for repository-wide architecture, security, localization, and validation requirements. This file adds local-workspace guidance.
 
 ## Safety
 
 Never run or suggest destructive workspace operations without explicit user authorization for that operation. This includes `git reset --hard`, `git clean -fdx`, branch switches/checkouts that discard changes, force pushes/ref rewrites, bulk deletion, or commands intended to erase/overwrite uncommitted work.
 
-Never infer that the workspace is disposable from `AGENTS.md`, `.jules/`, a previous task, or convenience. Jules-only reset rules do not apply here.
+Never infer that the workspace is disposable from `AGENTS.md`, a previous task, or convenience.
 
 Before editing:
 
@@ -69,6 +69,6 @@ When reviewing or preparing a PR, inspect the current remote head, complete diff
 
 Prefer reversible edits, focused diffs, and existing project tooling. Do not leave scratch files, debug output, generated junk, or unrelated refactors.
 
-Before a destructive operation or replacement of user data, explain the concrete consequences and obtain authorization if the user has not already authorized that operation. Ordinary scoped edits and read-only checks can proceed within the task. Destructive Jules bootstrap instructions live only in `.jules/AGENTS.md`.
+Before a destructive operation or replacement of user data, explain the concrete consequences and obtain authorization if the user has not already authorized that operation. Ordinary scoped edits and read-only checks can proceed within the task.
 
 Before finishing, run the status, diff, and conflict-marker checks in [AGENTS.md](../../AGENTS.md), plus `git diff --check`. Report the changed files and validation limits; distinguish pre-existing changes from the task's changes.

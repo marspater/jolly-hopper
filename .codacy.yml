@@ -19,7 +19,6 @@ engines:
 
 exclude_paths:
   - "**.md"
-  - ".jules/**"
   - ".github/**"
   - "SiphonTests/**"
   - "SiphonCore/MediaModelInits.swift"
