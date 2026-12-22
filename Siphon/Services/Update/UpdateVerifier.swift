@@ -120,6 +120,16 @@ public struct UpdateVerifier: Sendable {
             throw UpdateVerificationError.bundleNotFound(bundleURL)
         }
 
+        // A symlinked component would let files outside the bundle pass the checks below.
+        for component in ["Contents", "Contents/Info.plist", "Contents/MacOS"] {
+            let path = bundleURL.appendingPathComponent(component).path
+            // attributesOfItem does not follow a final symlink; a missing item fails the checks below.
+            let type = try? FileManager.default.attributesOfItem(atPath: path)[.type] as? FileAttributeType
+            guard type != .typeSymbolicLink else {
+                throw UpdateVerificationError.verificationFailed("App bundle has a symbolic link at \(component)")
+            }
+        }
+
         // 1. Read Info.plist from disk rather than Bundle(url:), which returns the
         // cached Bundle.main after an in-place atomic swap of the running app.
         let infoPlistURL = bundleURL.appendingPathComponent("Contents/Info.plist")

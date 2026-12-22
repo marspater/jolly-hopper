@@ -184,6 +184,23 @@ final class UpdateVerifierTests: XCTestCase {
         assertRejected(notExecutable, "Executable without execute permission")
     }
 
+    func testVerifyAppBundleRejectsSymlinkedBundleComponents() throws {
+        let fileManager = FileManager.default
+        let executable = try Data(contentsOf: try XCTUnwrap(Bundle.main.executableURL))
+        for component in ["Contents", "Contents/MacOS", "Contents/Info.plist"] {
+            let app = try makeFixtureApp(executable: executable)
+            let external = fileManager.temporaryDirectory.appendingPathComponent("external_\(UUID().uuidString)")
+            addTeardownBlock { try? FileManager.default.removeItem(at: external) }
+            let link = app.appendingPathComponent(component)
+            try fileManager.moveItem(at: link, to: external)
+            try fileManager.createSymbolicLink(at: link, withDestinationURL: external)
+
+            XCTAssertThrowsError(try UpdateVerifier.verifyAppBundle(bundleURL: app, allowAdHoc: true), component) { error in
+                XCTAssertTrue(error.localizedDescription.contains("symbolic link at \(component)"), "\(error)")
+            }
+        }
+    }
+
     func testVerifyAppBundleRejectsVersionThatDiffersFromRelease() throws {
         XCTAssertThrowsError(try UpdateVerifier.verifyAppBundle(bundleURL: try makeFixtureApp(version: "5.4.5"),
                                                                 expectedVersion: "v5.5.0")) { error in

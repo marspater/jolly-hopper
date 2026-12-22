@@ -1891,7 +1891,9 @@ public struct DownloadResult: Sendable {
     }
 
     /// Validates a stream URL returned by a site resolver or cached metadata before
-    /// passing it to yt-dlp. Requires `https`, no embedded credentials, and a public target.
+    /// passing it to yt-dlp. Requires `https`, no embedded credentials, and a host that is not
+    /// a private name or address literal. It does not resolve DNS: only the egress proxy
+    /// guarantees a public destination, and only for `enforcePublicNetworkBoundary` jobs.
     nonisolated static func isAllowedResolvedStreamURL(
         _ rawValue: String,
         allowedHostCheck: ((URL) -> Bool)? = nil
