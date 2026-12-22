@@ -69,6 +69,28 @@ final class LogSanitizationTests: XCTestCase {
         XCTAssertFalse(content.contains("abc12345secret"))
         XCTAssertTrue(content.contains("/Users/<USER>/"))
     }
+
+    @MainActor
+    func testExportLogsConcurrentWithLogTrimming() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("SiphonConcurrentLog-\(UUID().uuidString).log")
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        let line = "[2026-01-01 00:00:00] [INFO] " + String(repeating: "a", count: 512) + "\n"
+        let repeatCount = (2 * 1024 * 1024) / line.utf8.count + 10
+        let seed = String(repeating: line, count: repeatCount)
+        try Data(seed.utf8).write(to: file)
+
+        let logger = LoggerService(logFileURL: file)
+        await logger.initialLogLoadTask?.value
+
+        for i in 0..<8 {
+            logger.log("Concurrent log entry \(i)", level: .info)
+            let exported = try await logger.exportLogs()
+            defer { try? FileManager.default.removeItem(at: exported) }
+            let content = try String(contentsOf: exported, encoding: .utf8)
+            XCTAssertTrue(content.contains("Concurrent log entry \(i)"))
+        }
+    }
 }
 
 @MainActor

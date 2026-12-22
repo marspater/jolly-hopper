@@ -1591,4 +1591,20 @@ final class NotificationServiceTests: XCTestCase {
         manager.handleAppTermination()
         XCTAssertEqual(lateDownload.status, .downloading)
     }
+
+    @MainActor
+    func testClearDownloadsDoesNotStartQueuedItemMidBatch() {
+        let manager = DownloadManager.forTesting()
+        defer { manager.shutdown() }
+
+        let first = Download(url: "https://example.com/1", options: .default, title: "First")
+        first.status = .queued
+        let second = Download(url: "https://example.com/2", options: .default, title: "Second")
+        second.status = .queued
+        manager.downloads = [first, second]
+
+        manager.clearDownloads([first, second])
+        XCTAssertTrue(manager.downloads.isEmpty)
+        XCTAssertEqual(manager.activeExecutionCount, 0)
+    }
 }

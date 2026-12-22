@@ -25,7 +25,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         Self.launchAction?()
         Self.launchAction = nil
 
-        UNUserNotificationCenter.current().delegate = NotificationService.shared
         NotificationService.shared.setup()
         guard !NotificationService.isRunningTests else { return }
         Task.detached(priority: .utility) { UpdateInstaller.detachStaleUpdateImages() }
@@ -117,6 +116,7 @@ struct SiphonApp: App {
     @StateObject private var updateChecker = UpdateChecker()
     @AppStorage("startInBackground", store: UITestLaunchMode.defaults) private var startInBackground: Bool = false
     @AppStorage(UserDefaultsKeys.theme, store: UITestLaunchMode.defaults) private var theme: String = "system"
+    @Environment(\.openWindow) private var openWindow
     @State private var hasAppliedBackgroundMode = false
     /// A deep link in this launch keeps "Start in background" from closing the window it needs.
     @State private var hasHandledDeepLink = false
@@ -273,7 +273,12 @@ struct SiphonApp: App {
 
     /// Only the main window: Settings, Debug Log and Add Download keep their own state.
     private func bringMainWindowsForward() {
-        for window in NSApp.windows where window.identifier == NSUserInterfaceItemIdentifier("SiphonMainWindow") {
+        let mainWindows = NSApp.windows.filter { $0.identifier == NSUserInterfaceItemIdentifier("SiphonMainWindow") }
+        if mainWindows.isEmpty {
+            openWindow(id: "main")
+            return
+        }
+        for window in mainWindows {
             if window.isMiniaturized {
                 window.deminiaturize(nil)
             }

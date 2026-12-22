@@ -197,6 +197,7 @@ public final class UpdateInstaller: Sendable {
             stagedAppURL: stagedAppURL,
             expectedTeamID: expectedTeamID,
             allowAdHoc: allowAdHoc,
+            expectedVersion: expectedVersion,
             fileManager: fileManager
         )
     }
@@ -260,6 +261,7 @@ public final class UpdateInstaller: Sendable {
         stagedAppURL: URL,
         expectedTeamID: String? = nil,
         allowAdHoc: Bool = false,
+        expectedVersion: String? = nil,
         fileManager: FileManager = .default
     ) throws {
         try replaceVerifiedAppBundle(currentAppURL: currentAppURL, stagedAppURL: stagedAppURL, fileManager: fileManager,
@@ -267,7 +269,8 @@ public final class UpdateInstaller: Sendable {
             try UpdateVerifier.verifyAppBundle(
                 bundleURL: bundleURL,
                 expectedTeamID: expectedTeamID,
-                allowAdHoc: allowAdHoc
+                allowAdHoc: allowAdHoc,
+                expectedVersion: expectedVersion
             )
         }
     }

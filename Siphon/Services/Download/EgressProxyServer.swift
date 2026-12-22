@@ -52,7 +52,7 @@ enum EgressBoundary {
 
     /// yt-dlp hands these protocols to rtmpdump or FFmpeg, which ignore `--proxy`
     /// and would connect straight to whatever host the page names.
-    static let proxiedProtocolFilter = "[protocol!*=rtmp][protocol!*=rtsp][protocol!*=mms]"
+    static let proxiedProtocolFilter = "[protocol!*=rtmp][protocol!*=rtsp][protocol!*=mms][protocol!*=ftp][protocol!*=file][protocol!*=udp][protocol!*=rtp][protocol!*=srt][protocol!*=data]"
 
     /// Siphon always ends with `-- <url>`. A `--` earlier is a user option's
     /// value (`--add-header --`), so the options run to the last one.
@@ -281,34 +281,57 @@ public final class EgressProxyServer: @unchecked Sendable {
             self?.handleClientConnection(clientConn)
         }
 
-        let assignedPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
-            let resumed = AtomicBox(false)
-            let finish: @Sendable (Result<UInt16, Error>) -> Void = { result in
-                guard resumed.compareAndSet(expected: false, newValue: true) else { return }
-                if case .failure = result { newListener.cancel() }
-                continuation.resume(with: result)
+        struct StartState {
+            var continuation: CheckedContinuation<UInt16, Error>?
+            var result: Result<UInt16, Error>?
+        }
+        let startState = Mutex(StartState())
+        let finish: @Sendable (Result<UInt16, Error>) -> Void = { result in
+            let (won, continuation) = startState.withLock { state -> (Bool, CheckedContinuation<UInt16, Error>?) in
+                guard state.result == nil else { return (false, nil) }
+                state.result = result
+                return (true, state.continuation.take())
             }
+            guard won else { return }
+            if case .failure = result { newListener.cancel() }
+            continuation?.resume(with: result)
+        }
 
-            newListener.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    if let port = newListener.port?.rawValue {
-                        finish(.success(port))
-                    } else {
-                        finish(.failure(NSError(domain: "EgressProxyServer", code: -2, userInfo: [NSLocalizedDescriptionKey: "Proxy listener has no port"])))
-                    }
-                case .failed(let error):
-                    finish(.failure(error))
-                case .cancelled:
-                    finish(.failure(CancellationError()))
-                default:
-                    break
+        let assignedPort: UInt16 = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let immediate = startState.withLock { state -> Result<UInt16, Error>? in
+                    if let result = state.result { return result }
+                    state.continuation = continuation
+                    return nil
                 }
+                if let immediate {
+                    continuation.resume(with: immediate)
+                    return
+                }
+
+                newListener.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        if let port = newListener.port?.rawValue {
+                            finish(.success(port))
+                        } else {
+                            finish(.failure(NSError(domain: "EgressProxyServer", code: -2, userInfo: [NSLocalizedDescriptionKey: "Proxy listener has no port"])))
+                        }
+                    case .failed(let error):
+                        finish(.failure(error))
+                    case .cancelled:
+                        finish(.failure(CancellationError()))
+                    default:
+                        break
+                    }
+                }
+                queue.asyncAfter(deadline: .now() + 5.0) {
+                    finish(.failure(NSError(domain: "EgressProxyServer", code: -1, userInfo: [NSLocalizedDescriptionKey: "Proxy listener startup timed out"])))
+                }
+                newListener.start(queue: queue)
             }
-            queue.asyncAfter(deadline: .now() + 5.0) {
-                finish(.failure(NSError(domain: "EgressProxyServer", code: -1, userInfo: [NSLocalizedDescriptionKey: "Proxy listener startup timed out"])))
-            }
-            newListener.start(queue: queue)
+        } onCancel: {
+            finish(.failure(CancellationError()))
         }
 
         // stop() cancels the start task under this lock, so checking here (not

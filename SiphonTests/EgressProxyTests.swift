@@ -823,3 +823,28 @@ private final class MockHTTPServer: @unchecked Sendable {
         listener = nil
     }
 }
+
+extension EgressProxyTests {
+    func testProxyStartStopsPromptlyWhenCancelled() async {
+        let server = EgressProxyServer()
+        let start = Date()
+        let task = Task { try await server.start() }
+        task.cancel()
+        server.stop()
+        do {
+            _ = try await task.value
+        } catch {
+            // CancellationError is expected when cancelled before ready.
+        }
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertLessThan(elapsed, 2.0, "Cancelling proxy startup should return promptly instead of waiting for the 5 s timeout")
+        server.stop()
+    }
+
+    func testProxiedProtocolFilterBlocksAdditionalUnproxiedProtocols() {
+        let filter = EgressBoundary.proxiedProtocolFilter
+        for proto in ["rtmp", "rtsp", "mms", "ftp", "file", "udp", "rtp", "srt", "data"] {
+            XCTAssertTrue(filter.contains("[protocol!*=\(proto)]"), "Expected filter to exclude \(proto)")
+        }
+    }
+}

@@ -447,7 +447,7 @@ public struct HistoricDownload: Codable, Identifiable, Sendable {
         self.downloadDate = download.createdAt
         self.fileType = download.options.fileType
         self.status = download.status
-        self.thumbnailURL = download.thumbnailURL
+        self.thumbnailURL = download.thumbnailURL.flatMap(Self.persistableThumbnailURL)
         self.duration = download.duration
         self.errorMessage = download.errorMessage.map {
             LogSanitizer.sanitizeLogContentForExport(

@@ -17,13 +17,18 @@ function describeExpectedCommits(expectedCommit) {
   return commits.length > 1 ? `(any of ${commits.length} accepted commits)` : `'${expectedCommit}'`;
 }
 
+function parsePositiveInt(value, fallback) {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 function parseCliArgs(args) {
   const options = {
     url: 'https://jolly-hopper.onrender.com/healthz',
     expectedCommit: process.env.EXPECTED_COMMIT || process.env.CIRCLE_SHA1 || '',
     expectedVersion: process.env.EXPECTED_VERSION || process.env.TARGET_VERSION || process.env.APP_VERSION || '',
-    timeoutSeconds: Number.parseInt(process.env.DEPLOY_TIMEOUT_SEC || '180', 10),
-    intervalSeconds: Number.parseInt(process.env.DEPLOY_INTERVAL_SEC || '10', 10)
+    timeoutSeconds: parsePositiveInt(process.env.DEPLOY_TIMEOUT_SEC || '180', 180),
+    intervalSeconds: parsePositiveInt(process.env.DEPLOY_INTERVAL_SEC || '10', 10)
   };
 
   for (let i = 0; i < args.length; i++) {
@@ -33,9 +38,9 @@ function parseCliArgs(args) {
     } else if (arg === '--version' && i + 1 < args.length) {
       options.expectedVersion = args[++i];
     } else if (arg === '--timeout' && i + 1 < args.length) {
-      options.timeoutSeconds = Number.parseInt(args[++i], 10);
+      options.timeoutSeconds = parsePositiveInt(args[++i], options.timeoutSeconds);
     } else if (arg === '--interval' && i + 1 < args.length) {
-      options.intervalSeconds = Number.parseInt(args[++i], 10);
+      options.intervalSeconds = parsePositiveInt(args[++i], options.intervalSeconds);
     } else if (arg === '--url' && i + 1 < args.length) {
       options.url = args[++i];
     } else if (!arg.startsWith('-') && i === 0) {

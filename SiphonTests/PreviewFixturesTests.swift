@@ -46,5 +46,12 @@ struct PreviewFixturesTests {
         #expect(changed.withLock { $0 })
         feedback.clear()
     }
+
+    @Test func linearProgressBarGuardsNaNAndBounds() {
+        #expect(LinearProgressBar(value: .nan).safeValue == 0)
+        #expect(LinearProgressBar(value: -0.5).safeValue == 0)
+        #expect(LinearProgressBar(value: 1.5).safeValue == 1)
+        #expect(LinearProgressBar(value: 0.42).safeValue == 0.42)
+    }
 }
 #endif

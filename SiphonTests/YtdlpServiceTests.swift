@@ -8065,3 +8065,181 @@ final class YtdlpServiceTests: XCTestCase {
                  "--", "https://example.com/get_file/1/b.mp4/"])
     }
 }
+
+@Suite struct ResolvedStreamValidationAndBoundaryTests {
+    @MainActor
+    @Test func rejectsUnsafeResolvedAndCachedStreamURLs() {
+        #expect(YtdlpService.isAllowedResolvedStreamURL("https://cdn.example.com/video.mp4"))
+        #expect(!YtdlpService.isAllowedResolvedStreamURL("http://cdn.example.com/video.mp4"))
+        #expect(!YtdlpService.isAllowedResolvedStreamURL("rtmp://cdn.example.com/live/stream"))
+        #expect(!YtdlpService.isAllowedResolvedStreamURL("file:///etc/passwd"))
+        #expect(!YtdlpService.isAllowedResolvedStreamURL("https://user:pass@cdn.example.com/video.mp4"))
+        #expect(!YtdlpService.isAllowedResolvedStreamURL("https://127.0.0.1/boyfriend.mp4"))
+        #expect(!YtdlpService.isAllowedResolvedStreamURL("https://evil-boyfriend.example/x.mp4", allowedHostCheck: { url in
+            let host = url.host?.lowercased() ?? ""
+            return host == "boyfriend.tv" || host.hasSuffix(".boyfriend.tv")
+        }))
+
+        // Parser entry points must reject non-https, credentialed, and private targets.
+        let unsafeStarwank = #"<script>var tc = { video_url: 'http://127.0.0.1/v.mp4' };</script>"#
+        #expect(YtdlpService.parseStarwankMedia(html: unsafeStarwank, targetUrl: "https://starwank.com/videos/1/x/") == nil)
+        let unsafePussyspace = #"<script>new Playerjs({ file: "https://user:pass@www.pussyspace.com/reversebuffer?a=1.mp4" });</script>"#
+        #expect(YtdlpService.parsePussyspaceMedia(html: "", targetUrl: "https://www.pussyspace.com/vid-1-x/", playerHtml: unsafePussyspace) == nil)
+        let unsafeGuywh = #"var flashvars = { video_url: 'https://127.0.0.1/get_file/1.mp4' };"#
+        #expect(YtdlpService.guywhStreamURL(in: unsafeGuywh) == nil)
+        let service = YtdlpService(processRunner: MockYtdlpProcessRunner())
+        let unsafeBestCam: [String: Any] = [
+            "mp4": ["sources": [["label": "720p", "path": "a/b.mp4", "url": "http://127.0.0.1"]]]
+        ]
+        #expect(service.parseBestCamSources(from: unsafeBestCam).isEmpty)
+    }
+
+    @MainActor
+    @Test func removesFileURLAndInfoJSONArgumentsUnderBoundary() {
+        let args = ["--enable-file-urls", "--load-info-json", "/tmp/evil.json", "--no-mtime"]
+        #expect(YtdlpService.removingOutputLocationArguments(["--enable-file-urls", "--no-mtime"]) == ["--no-mtime"])
+        #expect(YtdlpService.removingProxyArguments(args) == ["--no-mtime"])
+    }
+
+    @Test func dependencyInstallerRunToExitCancelsPromptly() async throws {
+        let start = Date()
+        let task = Task {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            process.arguments = ["30"]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            return try await DependencyInstaller.runToExit(process, name: "sleep", timeout: 30)
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        task.cancel()
+        do {
+            _ = try await task.value
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+        #expect(Date().timeIntervalSince(start) < 3.0)
+    }
+}
+
+@Suite struct SiteResolverRegressionTests {
+    @Test func directVideoElementStreamsExtractsSafeMediaAndRejectsUnsafe() throws {
+        let page = try #require(URL(string: "https://example.org/video/123-sample/"))
+        let html = """
+        <div class="player-embed-inner">
+          <video controls width="640" height="360">
+            <source src="https://cdn.example.net/media/123.mp4?sig=abc&amp;exp=999" type="video/mp4"/>
+            <source src="//cdn.example.net/media/123_alt.mp4" type="video/mp4"/>
+            <source src="http://cdn.example.net/media/insecure.mp4" type="video/mp4"/>
+            <source src="https://127.0.0.1/media/local.mp4" type="video/mp4"/>
+            <source src="https://user:pass@cdn.example.net/media/creds.mp4" type="video/mp4"/>
+            <source src="https://cdn.example.net/ads/preroll.mp4" type="video/mp4"/>
+            <source src="https://cdn.example.net/thumb.jpg" type="image/jpeg"/>
+          </video>
+        </div>
+        <picture><source src="https://cdn.example.net/other.mp4" type="video/mp4"/></picture>
+        """
+        let streams = YtdlpService.directVideoElementStreams(html: html, pageURL: page)
+        #expect(streams.map(\.url) == [
+            "https://cdn.example.net/media/123.mp4?sig=abc&exp=999",
+            "https://cdn.example.net/media/123_alt.mp4"
+        ])
+        #expect(streams.allSatisfy { $0.frameURL == page.absoluteString })
+    }
+
+    @Test func directVideoElementStreamsIgnoresDataAttrsAndFindsStandaloneSelfClosingTags() throws {
+        let page = try #require(URL(string: "https://example.org/video/456-sample/"))
+        let html = """
+        <video data-src="https://cdn.example.net/old.mp4" data-type="video/mp4" src="https://cdn.example.net/current.mp4"></video>
+        <video data-type="video/mp4" src="https://cdn.example.net/no-ext-data-type" />
+        <video src="https://cdn.example.net/standalone.mp4" />
+        """
+        let streams = YtdlpService.directVideoElementStreams(html: html, pageURL: page)
+        #expect(streams.map(\.url) == [
+            "https://cdn.example.net/current.mp4",
+            "https://cdn.example.net/standalone.mp4"
+        ])
+        #expect(YtdlpService.capturedStream(url: "http://cdn.example.net/insecure.mp4", frameURL: page.absoluteString) == nil)
+        #expect(YtdlpService.capturedStream(url: "https://cdn.example.net/secure.mp4", frameURL: page.absoluteString) != nil)
+    }
+
+    @Test func pagePlayerFilesPreservesHTMLEscapedQueryParams() throws {
+        let page = try #require(URL(string: "https://www.example.name/g=sample_1"))
+        let mp4HTML = #"&quot;mp4&quot;:[1,[[0,&quot;https://cdn.example.name/v_720.mp4?a=1&amp;b=2&quot;]]]}]"#
+        let mp4Files = YtdlpService.pagePlayerFiles(html: mp4HTML, pageURL: page)
+        #expect(mp4Files.map(\.stream.url) == ["https://cdn.example.name/v_720.mp4?a=1&b=2"])
+        #expect(mp4Files.map(\.height) == [720])
+
+        let hlsHTML = #"&quot;urls&quot;:[0,{&quot;hls&quot;:[0,&quot;https://cdn.example.name/v__TPL_.mp4?sig=x&amp;exp=1&quot;]}]"#
+        let hlsFiles = YtdlpService.pagePlayerFiles(html: hlsHTML, pageURL: page)
+        #expect(hlsFiles.map(\.stream.url) == ["https://cdn.example.name/v__TPL_.mp4?sig=x&exp=1"])
+    }
+
+    @Test func guywhSkipsInsecureFirstMatchAndDecodesEntities() {
+        let html = """
+        var flashvars = {
+            video_url: 'http://cdn.example.net/insecure.mp4',
+            video_url: 'https://cdn.example.net/get_file/1.mp4?a=1&amp;b=2'
+        };
+        """
+        #expect(YtdlpService.guywhStreamURL(in: html) == "https://cdn.example.net/get_file/1.mp4?a=1&b=2")
+    }
+
+    @Test func pussyspaceAndStarwankDecodeEntitiesAndSkipInvalidFirstMatch() {
+        let playerHTML = """
+        <script>
+        var bad = new Playerjs({ file: "http://cdn.example.net/bad.mp4" });
+        var good = new Playerjs({ file: "//cdn.example.net/reversebuffer?a=1&amp;b=2&amp;q.mp4" });
+        </script>
+        """
+        let pussy = YtdlpService.parsePussyspaceMedia(
+            html: "<title>Sample</title>",
+            targetUrl: "https://www.pussyspace.com/vid-1-sample/",
+            playerHtml: playerHTML
+        )
+        #expect(pussy?.streamURL == "https://cdn.example.net/reversebuffer?a=1&b=2&q.mp4")
+
+        let starHTML = #"<script>var tc = { video_url: '//cdn.example.net/clip.mp4?a=1&amp;b=2' };</script>"#
+        let star = YtdlpService.parseStarwankMedia(
+            html: starHTML,
+            targetUrl: "https://starwank.com/videos/1/sample/"
+        )
+        #expect(star?.streamURL == "https://cdn.example.net/clip.mp4?a=1&b=2")
+    }
+
+    @Test func gffAcceptsRelativeAndWWWPlaybackRoutesAndDecodesThumb() {
+        let html = """
+        <title>Sample | GayForFans</title>
+        <meta property="og:image" content="https://cdn.gff.network/t.jpg?a=1&amp;b=2">
+        <div data-playback="/videos/sample-1/playback" data-duration="120"></div>
+        """
+        let media = YtdlpService.parseGFFPage(html, pageURL: "https://www.gayforfans.com/videos/sample-1")
+        #expect(media?.streamURL == "https://www.gayforfans.com/videos/sample-1/playback")
+        #expect(media?.thumbnailURL == "https://cdn.gff.network/t.jpg?a=1&b=2")
+    }
+
+    @MainActor
+    @Test func bestCamPreservesNonDefaultPorts() {
+        let service = YtdlpService(processRunner: MockYtdlpProcessRunner())
+        let json: [String: Any] = [
+            "mp4": [
+                "sources": [
+                    ["label": "720p", "res_id": 4, "path": "a/b.mp4", "url": "https://cdn.example.net:8443"]
+                ]
+            ]
+        ]
+        let sources = service.parseBestCamSources(from: json)
+        #expect(sources.first?.url == "https://cdn.example.net:8443")
+
+        let fristJSON: [String: Any] = [
+            "mp4": [
+                "fristDatas": [
+                    ["res_id": 4, "size": 100, "url": "https://cdn.example.net:9443/a/b.mp4"]
+                ]
+            ]
+        ]
+        let fristSources = service.parseBestCamSources(from: fristJSON)
+        #expect(fristSources.first?.url == "https://cdn.example.net:9443")
+    }
+}

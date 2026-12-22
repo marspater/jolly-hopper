@@ -173,7 +173,17 @@ public enum DownloadURLValidator {
         guard !trimmed.isEmpty else { return .empty }
 
         var normalized = trimmed
-        if !normalized.lowercased().hasPrefix("http://") && !normalized.lowercased().hasPrefix("https://") {
+        let lowered = normalized.lowercased()
+        if !lowered.hasPrefix("http://") && !lowered.hasPrefix("https://") {
+            if let schemeRange = lowered.range(of: "://") {
+                let scheme = lowered[..<schemeRange.lowerBound]
+                if !scheme.isEmpty,
+                   scheme.first?.isASCII == true,
+                   scheme.first?.isLetter == true,
+                   scheme.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "+" || $0 == "-" || $0 == ".") }) {
+                    return .invalidScheme
+                }
+            }
             if (normalized.contains(".") || normalized.hasPrefix("[")) && !normalized.contains(" ") {
                 normalized = "https://" + normalized
             } else {

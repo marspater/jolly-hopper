@@ -940,4 +940,54 @@ struct DownloadActivityAssertionTests {
         await executor.executeDownload(download, queue: DownloadQueue(), ytdlpVersion: nil, languageService: nil)
         #expect(!executor.hasActivityAssertion(for: download.id))
     }
+
+    @Test func finishedOutputFileRejectsPathsOutsideSaveFolder() throws {
+        let saveFolder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("siphon-finished-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: saveFolder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: saveFolder) }
+
+        let inside = saveFolder.appendingPathComponent("clip.mp4")
+        #expect(DownloadExecutor.finishedOutputFile(in: "SIPHON_FINAL_PATH:\(inside.path)", saveFolder: saveFolder) == inside.standardizedFileURL.resolvingSymlinksInPath())
+        #expect(DownloadExecutor.finishedOutputFile(in: "SIPHON_FINAL_PATH:../escape.mp4", saveFolder: saveFolder) == nil)
+        #expect(DownloadExecutor.finishedOutputFile(in: "SIPHON_FINAL_PATH:/tmp/other.mp4", saveFolder: saveFolder) == nil)
+        #expect(DownloadExecutor.finishedOutputFile(in: "SIPHON_FINAL_PATH:\(saveFolder.appendingPathComponent("note.txt").path)", saveFolder: saveFolder) == nil)
+    }
+
+    @Test func unwindingCancelledAttemptDoesNotOverwriteRetriedExitStatus() async {
+        final class CancellingRunner: YtdlpProcessRunning, @unchecked Sendable {
+            var onStart: (@Sendable () -> Void)?
+            func runCommand(_ args: [String]) async throws -> String {
+                throw CancellationError()
+            }
+            func runDownloadProcess(
+                args: [String],
+                saveFolder: URL,
+                processController: DownloadProcessController?,
+                onProgress: @escaping @Sendable (Double, String?, String?) -> Void,
+                onOutput: @escaping @Sendable (String) -> Void
+            ) async throws -> DownloadProcessResult {
+                onStart?()
+                throw YtdlpError.downloadFailed("Download was stopped.")
+            }
+        }
+        let runner = CancellingRunner()
+        let service = YtdlpService(processRunner: runner)
+        service.ytdlpPath = URL(fileURLWithPath: "/usr/bin/true")
+        let executor = DownloadExecutor(ytdlpService: service)
+        let download = Download(url: "https://example.com/v", options: .default, title: "t")
+        download.mediaInfo = MediaInfo(id: "1", title: "t", formats: [
+            MediaFormat(formatId: "18", ext: "mp4", resolution: "640x360", vcodec: "avc1", acodec: "mp4a")
+        ])
+        download.status = .queued
+        download.diagnostics.exitStatus = "pending"
+        let task = Task {
+            await executor.executeDownload(download, queue: DownloadQueue(), ytdlpVersion: "1.0", languageService: nil)
+        }
+        runner.onStart = {
+            task.cancel()
+        }
+        await task.value
+        #expect(download.diagnostics.exitStatus == "pending")
+    }
 }

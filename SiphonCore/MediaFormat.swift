@@ -4,6 +4,13 @@ extension MediaFormat {
     public var isKnownDRM: Bool { hasDRM == .protected }
     public var isDownloadable: Bool { !isKnownDRM && isWorking != false }
 
+    private static let dolbyVisionWordRegex = try? NSRegularExpression(pattern: #"\bdv\b"#, options: .caseInsensitive)
+
+    private static func containsDolbyVisionToken(_ note: String) -> Bool {
+        guard let regex = dolbyVisionWordRegex else { return false }
+        return regex.firstMatch(in: note, range: NSRange(note.startIndex..., in: note)) != nil
+    }
+
     public var isHDR: Bool {
         if let rangeName = dynamicRange?.lowercased(), !rangeName.isEmpty && rangeName != "sdr" {
             return true
@@ -15,7 +22,7 @@ extension MediaFormat {
             return true
         }
         let note = (formatNote ?? "").lowercased()
-        return note.contains("hdr") || note.contains("hlg") || note.contains("dv") || note.contains("10bit") || note.contains("10-bit")
+        return note.contains("hdr") || note.contains("hlg") || note.contains("dolby") || Self.containsDolbyVisionToken(note) || note.contains("10bit") || note.contains("10-bit")
     }
 
     public var hdrSummary: String? {
@@ -26,7 +33,7 @@ extension MediaFormat {
             tags.append("HDR")
         } else if (formatNote ?? "").localizedCaseInsensitiveContains("hlg") {
             tags.append("HLG")
-        } else if (formatNote ?? "").localizedCaseInsensitiveContains("dolby") || (formatNote ?? "").localizedCaseInsensitiveContains("dv") {
+        } else if (formatNote ?? "").localizedCaseInsensitiveContains("dolby") || Self.containsDolbyVisionToken(formatNote ?? "") {
             tags.append("Dolby Vision")
         }
 
@@ -189,7 +196,7 @@ extension MediaFormat {
     private static let videoCodecMarkers: [VideoCodec: CodecMarkers] = [
         .h264: CodecMarkers(prefixes: ["avc1"], substrings: ["h264"]),
         .h265: CodecMarkers(prefixes: ["hev1", "hvc1"], substrings: ["h265", "hevc"]),
-        .vp9: CodecMarkers(prefixes: ["vp9"], substrings: ["vp9"]),
+        .vp9: CodecMarkers(prefixes: ["vp9", "vp09"], substrings: ["vp9", "vp09"]),
         .av1: CodecMarkers(prefixes: ["av01"], substrings: ["av1"])
     ]
 

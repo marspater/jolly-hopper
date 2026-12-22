@@ -48,7 +48,7 @@
     }
 
     async function inspectResponse(response, active, collect) {
-        if (!active || !(response?.headers?.get?.("content-type") || "").includes("json")) return;
+        if (!active || !(response?.headers?.get?.("content-type") || "").toLowerCase().includes("json")) return;
         try {
             const data = await response.clone().json();
             collect(data);
@@ -115,7 +115,7 @@
             if (!observed.has(this)) {
                 observed.add(this);
                 this.addEventListener("load", () => {
-                    if (!active || !(this.getResponseHeader("content-type") || "").includes("json")) return;
+                    if (!active || !(this.getResponseHeader("content-type") || "").toLowerCase().includes("json")) return;
                     try {
                         if (this.responseType === "json") collect(this.response);
                         else if (!this.responseType || this.responseType === "text") collect(JSON.parse(this.responseText));

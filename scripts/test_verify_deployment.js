@@ -33,6 +33,22 @@ test('parseCliArgs correctly parses flags and positional arguments', () => {
   assert.equal(opts.intervalSeconds, 5);
 });
 
+test('parseCliArgs ignores non-positive or non-numeric timeout and interval values', () => {
+  const opts = parseCliArgs([
+    '--timeout', 'abc',
+    '--interval', '0'
+  ]);
+  assert.equal(opts.timeoutSeconds, 180);
+  assert.equal(opts.intervalSeconds, 10);
+
+  const negative = parseCliArgs([
+    '--timeout', '-5',
+    '--interval', '-1'
+  ]);
+  assert.equal(negative.timeoutSeconds, 180);
+  assert.equal(negative.intervalSeconds, 10);
+});
+
 test('verifyDeployment succeeds immediately when target matches expected commit', async () => {
   const logs = [];
   const fakeFetch = async () => new Response(JSON.stringify({

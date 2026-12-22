@@ -195,4 +195,32 @@ final class LogSanitizerTests: XCTestCase {
         }
         #expect(sanitized.contains("visible"))
     }
+
+    @Test func unparseableURLsDropCredentials() {
+        let raw = "https://admin:hunter2@bad host/v/stream?token=secret123#frag"
+        let sanitizedURL = LogSanitizer.sanitizeURLForLog(raw)
+        #expect(!sanitizedURL.contains("admin"))
+        #expect(!sanitizedURL.contains("hunter2"))
+        #expect(!sanitizedURL.contains("secret123"))
+        #expect(!sanitizedURL.contains("frag"))
+        #expect(sanitizedURL == "https://bad host/v/stream")
+
+        let noPath = LogSanitizer.sanitizeURLForLog("socks5://user:pass@bad host:1080")
+        #expect(!noPath.contains("user"))
+        #expect(!noPath.contains("pass"))
+        #expect(noPath == "socks5://bad host:1080")
+
+        let diagnostic = LogSanitizer.sanitizeDiagnosticText("Failed: https://admin:hunter2@example.com/v?token=secret123")
+        #expect(!diagnostic.contains("hunter2"))
+        #expect(!diagnostic.contains("secret123"))
+    }
+
+    @Test func exportKeyHeadersRedactSchemeValues() {
+        let raw = "X-Auth-Token: Bearer eyJhbGciOiJIUzI1NiJ9.payload\nX-API-Key: Basic c2VjcmV0OnBhc3M=\nDone"
+        let sanitized = LogSanitizer.sanitizeLogContentForExport(raw)
+        #expect(!sanitized.contains("eyJhbGciOiJIUzI1NiJ9"))
+        #expect(!sanitized.contains("c2VjcmV0OnBhc3M="))
+        #expect(sanitized.contains("X-Auth-Token: <REDACTED_KEY>"))
+        #expect(sanitized.contains("X-API-Key: <REDACTED_KEY>"))
+    }
 }

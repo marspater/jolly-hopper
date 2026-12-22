@@ -726,3 +726,24 @@ struct NotificationFallbackPipeTests {
         #expect(stderr.count == 16 * 1024, "Only a bounded diagnostic prefix should be retained")
     }
 }
+
+struct ProcessGroupDrainSafetyTests {
+    @Test func signalDrainingGroupIgnoresOwnOrInvalidGroup() {
+        // Must safely no-op on PID 0, PID 1, and Siphon's own process group.
+        DownloadProcessController.signalDrainingGroup(0, leaderStartTime: nil, SIGTERM)
+        DownloadProcessController.signalDrainingGroup(1, leaderStartTime: nil, SIGTERM)
+        DownloadProcessController.signalDrainingGroup(getpgrp(), leaderStartTime: nil, SIGTERM)
+    }
+
+    @Test func runCommandStopsOverflowingChildWithoutBlocking() async throws {
+        let runner = DefaultYtdlpProcessRunner(streamDrainTimeout: 2)
+        let start = Date()
+        do {
+            _ = try await runner.runCommand(["/bin/sh", "-c", "yes AAAAAAAAAAAAAAAA"])
+            Issue.record("Expected overflow error")
+        } catch let error as YtdlpError {
+            #expect(error.localizedDescription.contains("32 MB"))
+        }
+        #expect(Date().timeIntervalSince(start) < 5.0)
+    }
+}

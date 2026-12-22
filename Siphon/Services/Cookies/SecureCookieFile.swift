@@ -233,7 +233,7 @@ public final class SecureCookieFile: @unchecked Sendable {
                 let exp = Int(columns[4]) ?? defaultExpiry
                 let name = sanitizeCookieToken(String(columns[5]))
                 let val = sanitizeCookieToken(String(columns[6]))
-                if !name.isEmpty && !val.isEmpty {
+                if !domain.isEmpty && !name.isEmpty && !val.isEmpty {
                     let mapKey = CookieKey(domain: domain.lowercased(), path: path.isEmpty ? Self.rootPath : path, name: name)
                     cookieMap[mapKey] = CookieEntry(
                         domain: domain,

@@ -292,4 +292,52 @@ final class SecureCookieFileTests: XCTestCase {
         ), "A later browser with readable cookies still wins")
         file.cleanup()
     }
+
+    func testChromiumPrepareAcceptsUppercaseHTTPScheme() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let profile = root.appendingPathComponent("Default")
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(profile.appendingPathComponent("Cookies").path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+        CREATE TABLE meta(key TEXT, value TEXT);
+        INSERT INTO meta VALUES ('version','24');
+        CREATE TABLE cookies(host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, path TEXT, expires_utc INTEGER, is_secure INTEGER, is_httponly INTEGER, has_expires INTEGER);
+        INSERT INTO cookies VALUES('.example.com','session','ok',X'','/',0,1,1,0);
+        """
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+
+        let prepared = try ChromiumCookieReader.prepare(
+            ["yt-dlp", "--cookies-from-browser", "helium", "HTTPS://example.com/watch?v=1"],
+            rootOverride: root
+        )
+        let cookieFile = try XCTUnwrap(prepared.cookieFile)
+        defer { cookieFile.cleanup() }
+        XCTAssertFalse(prepared.args.contains("--cookies-from-browser"))
+        XCTAssertTrue(prepared.args.contains("--cookies"))
+        XCTAssertTrue(try String(contentsOf: cookieFile.fileURL, encoding: .utf8).contains("session\tok"))
+    }
+
+    func testCreateSkipsAdditionalNetscapeLinesWithEmptyDomain() throws {
+        XCTAssertThrowsError(try SecureCookieFile.create(
+            url: "https://example.com/v",
+            additionalNetscapeLines: [
+                "\tFALSE\t/\tTRUE\t0\tsid\tabc",
+                "\r\n\tFALSE\t/\tTRUE\t0\tsid2\tdef"
+            ]
+        ))
+
+        let cookie = try SecureCookieFile.create(
+            url: "https://example.com/v",
+            rawCookies: "good=1",
+            additionalNetscapeLines: ["\tFALSE\t/\tTRUE\t0\tbad\t2"]
+        )
+        defer { cookie.cleanup() }
+        let content = try String(contentsOf: cookie.fileURL, encoding: .utf8)
+        XCTAssertTrue(content.contains("good\t1"))
+        XCTAssertFalse(content.contains("bad\t2"))
+    }
 }

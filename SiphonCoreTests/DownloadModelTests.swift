@@ -467,4 +467,15 @@ final class DownloadModelTests: XCTestCase {
         XCTAssertEqual(try decoder.decode(DownloadStatus.self, from: Data(#""Tamamlandı""#.utf8)), .completed)
         XCTAssertThrowsError(try decoder.decode(DownloadStatus.self, from: Data(#""nonsense""#.utf8)))
     }
+
+    func testURLValidatorRejectsNonHTTPExplicitSchemes() {
+        XCTAssertEqual(DownloadURLValidator.validate("ftp://example.com/file.mp4"), .invalidScheme)
+        XCTAssertEqual(DownloadURLValidator.validate("file:///etc/passwd"), .invalidScheme)
+        XCTAssertEqual(DownloadURLValidator.validate("siphon://download?url=https://example.com/v"), .invalidScheme)
+        if case .valid(_, let normalized) = DownloadURLValidator.validate("example.com/video") {
+            XCTAssertEqual(normalized, "https://example.com/video")
+        } else {
+            XCTFail("Expected bare domain to normalize to https://")
+        }
+    }
 }

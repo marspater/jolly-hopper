@@ -47,7 +47,7 @@ function element() {
 }
 const body = element();
 const response = {
-    headers: { get: () => "application/json" },
+    headers: { get: () => "Application/JSON" },
     clone: () => ({ json: async () => ({ files: { source: { url: original } } }) })
 };
 let fetchArgs;
@@ -55,7 +55,7 @@ const previousFetch = async (...args) => { fetchArgs = args; return response; };
 class FakeXHR {
     constructor() { this.handlers = {}; this.responseType = "json"; }
     addEventListener(type, handler) { this.handlers[type] = handler; }
-    getResponseHeader() { return "application/json"; }
+    getResponseHeader() { return "Application/JSON"; }
     send(value) { return value; }
 }
 const previousSend = FakeXHR.prototype.send;

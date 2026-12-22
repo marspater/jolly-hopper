@@ -589,6 +589,50 @@ final class MediaInfoTests: XCTestCase {
         invalidOptions.videoResolution = .r1080p
         let fallbackResolved = info.resolveSelectedFormats(options: invalidOptions).map(\.formatId)
         XCTAssertEqual(fallbackResolved, ["137", "140"])
+
+        // Video + storyboard (acodec == "none") is not a valid dual pair and falls back
+        var storyboardPairOptions = DownloadOptions.default
+        storyboardPairOptions.selectedFormatId = "137+sb2"
+        storyboardPairOptions.videoResolution = .r1080p
+        let storyboardPairResolved = info.resolveSelectedFormats(options: storyboardPairOptions).map(\.formatId)
+        XCTAssertEqual(storyboardPairResolved, ["137", "140"])
+    }
+
+    func testVP9CodecMatchesVP09Streams() {
+        let vp09 = MediaFormat(
+            formatId: "313",
+            ext: "webm",
+            resolution: "3840x2160",
+            vcodec: "vp09.02.51.10.01.09.18.00.00",
+            acodec: "none"
+        )
+        let h264 = MediaFormat(
+            formatId: "137",
+            ext: "mp4",
+            resolution: "1920x1080",
+            vcodec: "avc1.640028",
+            acodec: "none"
+        )
+        var options = DownloadOptions.default
+        options.videoCodec = .vp9
+        options.videoResolution = .best
+        XCTAssertTrue(MediaFormat.compareVideoFormats(vp09, h264, options: options))
+    }
+
+    func testHDRDVDetectionRequiresWholeWord() {
+        let dvd = MediaFormat(formatId: "1", ext: "mp4", formatNote: "DVD rip")
+        let advanced = MediaFormat(formatId: "2", ext: "mp4", formatNote: "advanced video")
+        let dv = MediaFormat(formatId: "3", ext: "mp4", formatNote: "1080p DV")
+        let dolby = MediaFormat(formatId: "4", ext: "mp4", formatNote: "Dolby Vision")
+
+        XCTAssertFalse(dvd.isHDR)
+        XCTAssertNil(dvd.hdrSummary)
+        XCTAssertFalse(advanced.isHDR)
+        XCTAssertNil(advanced.hdrSummary)
+        XCTAssertTrue(dv.isHDR)
+        XCTAssertEqual(dv.hdrSummary, "Dolby Vision")
+        XCTAssertTrue(dolby.isHDR)
+        XCTAssertEqual(dolby.hdrSummary, "Dolby Vision")
     }
 
     // MARK: - MediaInfo.prunedForCompletion Tests

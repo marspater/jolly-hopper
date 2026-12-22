@@ -250,7 +250,7 @@ struct DownloadRowView: View {
         )
         .overlay(alignment: .bottom) {
             if download.status == .downloading || download.status == .processing {
-                LinearProgressBar(value: max(0, min(1, download.progress)))
+                LinearProgressBar(value: download.progress)
                     .padding(.horizontal, SiphonTheme.spacing14)
                     .padding(.bottom, SiphonTheme.spacing6)
                     .transition(.opacity)

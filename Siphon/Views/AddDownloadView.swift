@@ -989,6 +989,7 @@ struct AddDownloadView: View {
                     selection: Binding(
                         get: { isVideoTab },
                         set: { isVideo in
+                            guard isVideo != isVideoTab else { return }
                             isVideoTab = isVideo
                             fileType = isVideo ? .mp4 : .mp3
                         }
@@ -1591,7 +1592,7 @@ struct AddDownloadView: View {
                 }
                 .buttonStyle(.siphonPrimary)
                 .disabled(count == 0)
-                .keyboardShortcut(.return)
+                .keyboardShortcut(.return, modifiers: focusedField == .batch ? .command : [])
             } else {
                 let downloadTitle = downloadMode == .playlist
                     ? String(format: languageService.s("download_selected"), selectedPlaylistIds.count)

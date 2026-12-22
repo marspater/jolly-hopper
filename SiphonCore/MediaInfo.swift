@@ -283,7 +283,7 @@ extension MediaInfo {
 
     private func isValidDualFormatPair(_ matched: [MediaFormat]) -> Bool {
         let hasVideo = matched.contains(where: { !$0.isAudioOnly })
-        let hasAudio = matched.contains(where: { $0.isAudioOnly || $0.vcodec == "none" || $0.vcodec == nil })
+        let hasAudio = matched.contains(where: { ($0.isAudioOnly || $0.vcodec == "none" || $0.vcodec == nil) && $0.acodec != "none" })
         return hasVideo && hasAudio
     }
 

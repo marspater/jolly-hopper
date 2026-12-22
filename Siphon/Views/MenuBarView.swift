@@ -62,12 +62,14 @@ struct MenuBarView: View {
         .siphonWindowBackground()
         .onAppear {
             customPresets = CustomPreset.loadAll(from: UITestLaunchMode.storage)
+            reconcileSelectedPreset()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                 isFieldFocused = true
             }
         }
         .onChange(of: customPresetsData) { _, _ in
             customPresets = CustomPreset.loadAll(from: UITestLaunchMode.storage)
+            reconcileSelectedPreset()
         }
         .onChange(of: selectedType) { _, newValue in
             if newValue == "audio" {
@@ -226,6 +228,14 @@ struct MenuBarView: View {
             ForEach(downloadManager.downloadingDownloads.prefix(3)) { download in
                 MenuBarActiveDownloadRow(download: download)
             }
+        }
+    }
+
+    private func reconcileSelectedPreset() {
+        guard selectedPreset.hasPrefix("custom_") else { return }
+        let idString = String(selectedPreset.dropFirst(7))
+        if !customPresets.contains(where: { $0.id.uuidString == idString }) {
+            selectedPreset = selectedType == "audio" ? "audio_only" : "best_quality"
         }
     }
 
