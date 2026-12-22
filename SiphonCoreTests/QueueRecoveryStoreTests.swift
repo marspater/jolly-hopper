@@ -190,6 +190,9 @@ final class QueueRecoveryStoreTests: XCTestCase {
 
         let backupURL = recoveryFileURL.appendingPathExtension("unsupported-v2")
         XCTAssertTrue(FileManager.default.fileExists(atPath: backupURL.path), "Unsupported snapshot must be backed up")
+        let backupAttrs = try FileManager.default.attributesOfItem(atPath: backupURL.path)
+        let backupPermissions = (backupAttrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        XCTAssertEqual(backupPermissions & 0o777, 0o600, "Backup snapshot must have strict 0o600 permissions")
 
         let cleanShutdownSucceeded = store.markCleanShutdown()
         XCTAssertTrue(cleanShutdownSucceeded)

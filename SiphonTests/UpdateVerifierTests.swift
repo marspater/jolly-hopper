@@ -184,6 +184,23 @@ final class UpdateVerifierTests: XCTestCase {
         assertRejected(notExecutable, "Executable without execute permission")
     }
 
+    func testVerifyAppBundleRejectsSymlinkedBundleComponents() throws {
+        let fileManager = FileManager.default
+        let executable = try Data(contentsOf: try XCTUnwrap(Bundle.main.executableURL))
+        for component in ["Contents", "Contents/MacOS", "Contents/Info.plist"] {
+            let app = try makeFixtureApp(executable: executable)
+            let external = fileManager.temporaryDirectory.appendingPathComponent("external_\(UUID().uuidString)")
+            addTeardownBlock { try? FileManager.default.removeItem(at: external) }
+            let link = app.appendingPathComponent(component)
+            try fileManager.moveItem(at: link, to: external)
+            try fileManager.createSymbolicLink(at: link, withDestinationURL: external)
+
+            XCTAssertThrowsError(try UpdateVerifier.verifyAppBundle(bundleURL: app, allowAdHoc: true), component) { error in
+                XCTAssertTrue(error.localizedDescription.contains("symbolic link at \(component)"), "\(error)")
+            }
+        }
+    }
+
     func testVerifyAppBundleRejectsVersionThatDiffersFromRelease() throws {
         XCTAssertThrowsError(try UpdateVerifier.verifyAppBundle(bundleURL: try makeFixtureApp(version: "5.4.5"),
                                                                 expectedVersion: "v5.5.0")) { error in
@@ -1044,6 +1061,51 @@ final class UpdateVerifierTests: XCTestCase {
         let data = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
         XCTAssertEqual(UpdateInstaller.staleUpdateMountPoints(hdiutilInfo: data, stagedPrefix: staged), ["/Volumes/Siphon"])
         XCTAssertEqual(UpdateInstaller.staleUpdateMountPoints(hdiutilInfo: Data("junk".utf8), stagedPrefix: staged), [])
+    }
+
+    func testVerifyAppBundleReadsUpdatedOnDiskMetadataAfterSwap() throws {
+        let executableData = try Data(contentsOf: try XCTUnwrap(Bundle.main.executableURL))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("updater_cache_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+
+        func buildApp(_ name: String, version: String) throws -> URL {
+            let app = root.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+            let info: [String: Any] = [
+                "CFBundleIdentifier": UpdateVerifier.siphonBundleID,
+                "CFBundleExecutable": "Siphon",
+                "CFBundleShortVersionString": version,
+                "CFBundlePackageType": "APPL"
+            ]
+            try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+                .write(to: app.appendingPathComponent("Contents/Info.plist"))
+            let bin = app.appendingPathComponent("Contents/MacOS/Siphon")
+            try executableData.write(to: bin)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.path)
+            return app
+        }
+
+        let current = try buildApp("Current.app", version: "1.0.0")
+        let staged = try buildApp("Staged.app", version: "2.0.0")
+
+        // Warm Foundation's Bundle cache with v1.0.0 before swapping in v2.0.0 at the same URL.
+        let cachedBundle = try XCTUnwrap(Bundle(url: current))
+        XCTAssertEqual(cachedBundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String, "1.0.0")
+
+        try UpdateInstaller.replaceAppBundle(
+            currentAppURL: current,
+            stagedAppURL: staged,
+            allowAdHoc: true,
+            expectedVersion: "2.0.0"
+        )
+
+        XCTAssertNoThrow(try UpdateVerifier.verifyAppBundle(bundleURL: current, allowAdHoc: true, expectedVersion: "2.0.0"))
+        assertRejected(current, expectedVersion: "1.0.0", "Post-swap verification must read on-disk Info.plist rather than cached Bundle")
+
+        let symlinkApp = root.appendingPathComponent("Symlink.app")
+        try FileManager.default.createSymbolicLink(at: symlinkApp, withDestinationURL: staged)
+        assertRejected(symlinkApp, "Symlinked .app bundle must be rejected")
     }
 }
 

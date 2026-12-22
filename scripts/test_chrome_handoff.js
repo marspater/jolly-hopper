@@ -160,6 +160,18 @@ for (const extension of ["Chrome", "Firefox", "Safari"]) {
         assert.equal(tabUrl.searchParams.get("injected"), null);
     });
 
+    test(`${extension}: malformed null session record does not block cleanup of valid overdue tab`, async () => {
+        const browser = mockBrowser(extension);
+        const worker = browser.startWorker();
+        await worker.openDeepLink(handoff);
+        browser.records[prefix + 999] = null;
+        browser.advance(60000);
+        browser.startWorker();
+        await flush();
+        assert.equal(browser.tabs.size, 0);
+        assert.equal(browser.records[prefix + 1], undefined);
+    });
+
 }
 
 for (const extension of ["Firefox", "Safari"]) {

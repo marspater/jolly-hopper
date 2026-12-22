@@ -185,31 +185,29 @@ class LoggerService: ObservableObject {
     func exportLogs() async throws -> URL {
         let fileURL = logFileURL
 
-        // Serialize the export behind pending file writes. log() updates the
-        // in-memory array immediately but persists on fileQueue, so reading the
-        // file without draining that queue can export a stale snapshot.
-        await withCheckedContinuation { continuation in
+        // Serialize the read on fileQueue behind pending appends and trims so a
+        // concurrent trimLogFile cannot truncate logFileURL mid-read.
+        let rawData: Data = try await withCheckedThrowingContinuation { continuation in
             fileQueue.async {
-                continuation.resume()
+                do {
+                    continuation.resume(returning: try Data(contentsOf: fileURL))
+                } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                    // A new logger has no history yet. Only a confirmed missing file
+                    // is empty history: an unreadable log or an inaccessible parent
+                    // directory is an error, not an apparently successful empty export.
+                    continuation.resume(returning: Data())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
             }
         }
 
-        return try await Task.detached(priority: .userInitiated) { [fileURL] () -> URL in
+        return try await Task.detached(priority: .userInitiated) { [rawData] () -> URL in
             let fileManager = FileManager.default
             // One fixed name: each export replaces the last instead of
             // leaving another copy of the log in the temporary folder.
             let exportFilename = "Siphon_Exported_Logs.log"
             let exportURL = (UITestLaunchMode.isolatedRoot ?? fileManager.temporaryDirectory).appendingPathComponent(exportFilename)
-
-            let rawData: Data
-            do {
-                rawData = try Data(contentsOf: fileURL)
-            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-                // A new logger has no history yet. Only a confirmed missing file
-                // is empty history: an unreadable log or an inaccessible parent
-                // directory is an error, not an apparently successful empty export.
-                rawData = Data()
-            }
 
             let rawContent = String(decoding: rawData, as: UTF8.self)
             let sanitized = Self.sanitizeLogContentForExport(rawContent)

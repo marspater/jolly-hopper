@@ -97,16 +97,63 @@ actor DependencyInstaller {
     /// Runs a trial invocation off the actor's thread. A binary that never
     /// exits is killed after `timeout` instead of blocking installation forever.
     static func runToExit(_ process: Process, name: String, timeout: TimeInterval = 60) async throws -> Int32 {
-        let exited = ResumeOnce<Bool>()
-        process.terminationHandler = { _ in exited.resume(true) }
-        try process.run()
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) { exited.resume(false) }
-        let finished = await withCheckedContinuation { exited.attach($0) }
-        guard finished else {
-            kill(process.processIdentifier, SIGKILL)
+        enum RunOutcome: Sendable {
+            case exited
+            case timedOut
+            case cancelled
+        }
+        struct LaunchState: Sendable {
+            var pid: pid_t = 0
+            var startTime: UInt64?
+            var cancelled = false
+        }
+        let launchState = Mutex(LaunchState())
+        let killIfOwned: @Sendable () -> Void = {
+            let snapshot = launchState.withLock { $0 }
+            guard snapshot.pid > 0, let startTime = snapshot.startTime,
+                  DownloadProcessController.processStartTime(snapshot.pid) == startTime else { return }
+            kill(snapshot.pid, SIGKILL)
+        }
+        let exited = ResumeOnce<RunOutcome>()
+        process.terminationHandler = { _ in exited.resume(.exited) }
+        defer { process.terminationHandler = nil }
+
+        let outcome = try await withTaskCancellationHandler {
+            if launchState.withLock({ $0.cancelled }) || Task.isCancelled {
+                throw CancellationError()
+            }
+            try process.run()
+            let pid = process.processIdentifier
+            let startTime = DownloadProcessController.processStartTime(pid)
+            let cancelledDuringLaunch = launchState.withLock { state -> Bool in
+                state.pid = pid
+                state.startTime = startTime
+                return state.cancelled
+            }
+            if cancelledDuringLaunch {
+                killIfOwned()
+                return RunOutcome.cancelled
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
+                exited.resume(.timedOut)
+            }
+            return await withCheckedContinuation { exited.attach($0) }
+        } onCancel: {
+            launchState.withLock { $0.cancelled = true }
+            killIfOwned()
+            exited.resume(.cancelled)
+        }
+
+        switch outcome {
+        case .exited:
+            return process.terminationStatus
+        case .cancelled:
+            if process.isRunning { killIfOwned() }
+            throw CancellationError()
+        case .timedOut:
+            if process.isRunning { killIfOwned() }
             throw InstallError.executionFailed(binary: name, message: "Timed out after \(Int(timeout)) seconds")
         }
-        return process.terminationStatus
     }
 
     /// URLSession treats an HTTP error page as a successful download, which
@@ -1843,6 +1890,27 @@ public struct DownloadResult: Sendable {
         let formatNote: String?
     }
 
+    /// Validates a stream URL returned by a site resolver or cached metadata before
+    /// passing it to yt-dlp. Requires `https`, no embedded credentials, and a host that is not
+    /// a private name or address literal. It does not resolve DNS: only the egress proxy
+    /// guarantees a public destination, and only for `enforcePublicNetworkBoundary` jobs.
+    nonisolated static func isAllowedResolvedStreamURL(
+        _ rawValue: String,
+        allowedHostCheck: ((URL) -> Bool)? = nil
+    ) -> Bool {
+        guard let url = URL(string: rawValue),
+              url.scheme?.lowercased() == "https",
+              url.user == nil,
+              url.password == nil,
+              ExternalDownloadTargetPolicy.isAllowed(url, resolveDNS: false) else {
+            return false
+        }
+        if let allowedHostCheck {
+            return allowedHostCheck(url)
+        }
+        return true
+    }
+
     private func reusedDirectMedia(
         mediaInfo: MediaInfo?,
         selectedFormatId: String?,
@@ -1858,7 +1926,8 @@ public struct DownloadResult: Sendable {
                    selectedId.replacingOccurrences(of: "p", with: "").lowercased()
            }),
            let streamURL = matched.manifestUrl,
-           !streamURL.isEmpty {
+           !streamURL.isEmpty,
+           Self.isAllowedResolvedStreamURL(streamURL) {
             return ReusedDirectMedia(
                 streamURL: streamURL,
                 title: mediaInfo?.title,
@@ -1871,6 +1940,7 @@ public struct DownloadResult: Sendable {
         if let streamURL = mediaInfo?.manifestUrl ?? mediaInfo?.originalUrl,
            !streamURL.isEmpty,
            streamURL != normalizedURL,
+           Self.isAllowedResolvedStreamURL(streamURL),
            fallbackIsAllowed(streamURL) {
             return ReusedDirectMedia(
                 streamURL: streamURL,
@@ -1987,7 +2057,8 @@ public struct DownloadResult: Sendable {
             customThumbnailURL = recuMedia.thumbnailURL
             recuUserAgent = recuMedia.userAgent
         } else if isBoyfriendTVURL(url) {
-            if let streamURL = mediaInfo?.manifestUrl ?? mediaInfo?.originalUrl, !streamURL.isEmpty, streamURL.contains("boyfriend"),
+            if let streamURL = mediaInfo?.manifestUrl ?? mediaInfo?.originalUrl, !streamURL.isEmpty,
+               Self.isAllowedResolvedStreamURL(streamURL, allowedHostCheck: { self.isBoyfriendTVURL($0.absoluteString) }),
                Self.resolvedStreamIsFresh(mediaInfo) {
                 targetURL = resolveBoyfriendTVStreamURLForDownload(streamURL: streamURL, options: options)
                 customResolvedTitle = mediaInfo?.title
@@ -2023,6 +2094,7 @@ public struct DownloadResult: Sendable {
             // for a recovered queue item, which has no capture time) capture again.
             let media: MediaInfo
             if let mediaInfo, let stream = mediaInfo.manifestUrl, !stream.isEmpty, playerCaptureSite(for: stream) == nil,
+               Self.isAllowedResolvedStreamURL(stream),
                let fetchedAt = mediaInfo.fetchedAt, Date().timeIntervalSince(fetchedAt) < Self.resolvedStreamMaxAge {
                 media = mediaInfo
             } else {
@@ -2038,11 +2110,14 @@ public struct DownloadResult: Sendable {
                     formatOptions.selectedFormatId = nil
                 }
             }
-            var stream = media.manifestUrl
+            var stream = media.manifestUrl.flatMap { Self.isAllowedResolvedStreamURL($0) ? $0 : nil }
             if captureSite.source == .pageFiles {
                 let pick = formatOptions.selectedFormatId
                     ?? media.resolveSelectedFormats(options: formatOptions).first(where: { !$0.isAudioOnly })?.formatId
-                stream = media.formats?.first(where: { $0.formatId == pick })?.manifestUrl ?? stream
+                if let chosenStream = media.formats?.first(where: { $0.formatId == pick })?.manifestUrl,
+                   Self.isAllowedResolvedStreamURL(chosenStream) {
+                    stream = chosenStream
+                }
             }
             targetURL = stream ?? targetURL
             customResolvedTitle = media.title
@@ -2308,7 +2383,7 @@ public struct DownloadResult: Sendable {
         // fetched from, only while its signed stream URLs are surely fresh.
         var infoJSONFile: URL?
         var infoJSON: Data?
-        let isDirectMP4Info = isGuywhURL(url) && targetURL != normalizedURL
+        let isDirectMP4Info = isGuywhURL(url) && targetURL != normalizedURL && !targetURL.lowercased().contains(".m3u8")
         if isDirectMP4Info {
             infoJSON = Self.directMP4InfoJSON(streamURL: targetURL, pageURL: normalizedURL, title: customResolvedTitle)
         } else if targetURL == normalizedURL,
@@ -2624,7 +2699,8 @@ public struct DownloadResult: Sendable {
                 }
 
                 // Strategy 3: HLS / stream error -> FFmpeg downloader
-                if !errText.isEmpty, isLiveHlsError(errText), !currentArgs.contains("--downloader"), !triedStrategies.contains(.useFfmpegHls) {
+                // Skip under the egress boundary: FFmpeg ignores yt-dlp's --proxy.
+                if EgressBoundary.proxyURL == nil, !errText.isEmpty, isLiveHlsError(errText), !currentArgs.contains("--downloader"), !triedStrategies.contains(.useFfmpegHls) {
                     triedStrategies.insert(.useFfmpegHls)
                     LoggerService.shared.log("Live HLS / stream format detected (\(errText.trimmingCharacters(in: .whitespacesAndNewlines))). Retrying download with FFmpeg downloader...", level: .warning)
                     onOutput("[Siphon Info] HLS stream requires FFmpeg downloader. Retrying with FFmpeg downloader...\n")
@@ -2636,7 +2712,7 @@ public struct DownloadResult: Sendable {
                     if !ffmpegArgs.contains("--hls-use-mpegts") {
                         recoveryArgs.append("--hls-use-mpegts")
                     }
-                    ffmpegArgs.insert(contentsOf: recoveryArgs, at: ffmpegArgs.firstIndex(of: "--") ?? ffmpegArgs.endIndex)
+                    ffmpegArgs.insert(contentsOf: recoveryArgs, at: ffmpegArgs.lastIndex(of: "--") ?? ffmpegArgs.endIndex)
                     currentArgs = ffmpegArgs
                     continue
                 }
@@ -4175,7 +4251,7 @@ public struct DownloadResult: Sendable {
         let streams: [CapturedStream]
     }
 
-    /// Page scripts report these, so only plain http(s) URLs pass. Ads are dropped
+    /// Page scripts report these, so only plain https URLs pass. Ads are dropped
     /// by name here and, like previews, by duration when the stream is probed.
     /// `filterAds` drops preroll-looking URLs a WebKit player loaded. A page's own player
     /// props skip it: their CDN shards by hash suffix, so a path can contain `/ad/`.
@@ -4183,7 +4259,7 @@ public struct DownloadResult: Sendable {
         guard url.count < 4096,
               let stream = URL(string: url),
               let frame = URL(string: frameURL),
-              ["http", "https"].contains(stream.scheme?.lowercased() ?? ""),
+              stream.scheme?.lowercased() == "https",
               ["http", "https"].contains(frame.scheme?.lowercased() ?? ""),
               stream.host?.isEmpty == false,
               stream.user == nil,
@@ -4207,8 +4283,8 @@ public struct DownloadResult: Sendable {
     }
 
     nonisolated private static let pageFileListRegex = try? NSRegularExpression(pattern: #"&quot;mp4&quot;:\[1,\[(.*?)\]\]\]"#)
-    nonisolated private static let pageFileRegex = try? NSRegularExpression(pattern: #"https:[^&"\s]+?(?:_(\d+))?\.mp4"#)
-    nonisolated private static let pageHLSRegex = try? NSRegularExpression(pattern: #"&quot;urls&quot;:\[0,\{&quot;hls&quot;:\[0,&quot;(https:[^&"\s]+)&quot;"#)
+    nonisolated private static let pageFileRegex = try? NSRegularExpression(pattern: #"https:(?:(?!&quot;)[^"\s])+?(?:_(\d+))?\.mp4(?:\?(?:(?!&quot;)[^"\s])*)?"#)
+    nonisolated private static let pageHLSRegex = try? NSRegularExpression(pattern: #"&quot;urls&quot;:\[0,\{&quot;hls&quot;:\[0,&quot;(https:(?:(?!&quot;)[^"\s])+?)&quot;"#)
 
     /// The signed MP4 files in the player's props (an Astro island, so HTML-escaped
     /// JSON), largest first. Older uploads have one file with no height suffix.
@@ -4218,15 +4294,16 @@ public struct DownloadResult: Sendable {
         guard let listRegex = pageFileListRegex, let fileRegex = pageFileRegex,
               let list = firstRegexCapture(in: html, regexes: [listRegex], transform: { $0 }) else {
             guard let hlsRegex = pageHLSRegex,
-                  let hls = firstRegexCapture(in: html, regexes: [hlsRegex], transform: { $0 }),
+                  let hls = firstRegexCapture(in: html, regexes: [hlsRegex], transform: { $0.decodingHTMLEntities() }),
                   let stream = capturedStream(url: hls, frameURL: pageURL.absoluteString, filterAds: false) else { return [] }
             return [(0, stream)]
         }
         let range = NSRange(list.startIndex..., in: list)
         return fileRegex.matches(in: list, range: range)
             .compactMap { match -> (height: Int, stream: CapturedStream)? in
-                guard let urlRange = Range(match.range, in: list),
-                      let stream = capturedStream(url: String(list[urlRange]), frameURL: pageURL.absoluteString, filterAds: false) else { return nil }
+                guard let urlRange = Range(match.range, in: list) else { return nil }
+                let decoded = String(list[urlRange]).decodingHTMLEntities()
+                guard let stream = capturedStream(url: decoded, frameURL: pageURL.absoluteString, filterAds: false) else { return nil }
                 let height = Range(match.range(at: 1), in: list).flatMap { Int(list[$0]) } ?? 0
                 return (height, stream)
             }
@@ -4234,6 +4311,100 @@ public struct DownloadResult: Sendable {
     }
 
     nonisolated private static let pageVideoIdRegex = try? NSRegularExpression(pattern: #"video:\{id:"([A-Za-z0-9][A-Za-z0-9_-]{0,199})""#)
+    nonisolated private static let videoBlockRegex = try? NSRegularExpression(
+        pattern: #"<video\b([^>]*)>(.*?)</video>"#,
+        options: [.caseInsensitive, .dotMatchesLineSeparators]
+    )
+    nonisolated private static let selfClosingVideoTagRegex = try? NSRegularExpression(
+        pattern: #"<video\b([^>]*)>"#,
+        options: [.caseInsensitive]
+    )
+    nonisolated private static let sourceTagRegex = try? NSRegularExpression(
+        pattern: #"<source\b([^>]*)>"#,
+        options: [.caseInsensitive]
+    )
+    nonisolated private static let htmlSrcAttrRegex = try? NSRegularExpression(
+        pattern: #"(?:^|\s)src\s*=\s*["']([^"']+)["']"#,
+        options: [.caseInsensitive]
+    )
+    nonisolated private static let htmlTypeAttrRegex = try? NSRegularExpression(
+        pattern: #"(?:^|\s)type\s*=\s*["']([^"']+)["']"#,
+        options: [.caseInsensitive]
+    )
+
+    nonisolated private static func normalizedCandidateStreamURL(_ raw: String, relativeTo baseURL: URL? = nil) -> String {
+        var value = raw
+            .replacingOccurrences(of: "\\/", with: "/")
+            .replacingOccurrences(of: "\\u0026", with: "&")
+            .decodingHTMLEntities()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix("//") {
+            value = "https:" + value
+        }
+        if let baseURL, let resolved = URL(string: value, relativeTo: baseURL)?.absoluteURL {
+            return resolved.absoluteString
+        }
+        return value
+    }
+
+    /// Direct media streams declared inside HTML `<video>` / `<source>` elements
+    /// (for example WordPress Video.js / VideoPack embeds such as `justthegays.com`).
+    nonisolated static func directVideoElementStreams(html: String, pageURL: URL) -> [CapturedStream] {
+        var results: [CapturedStream] = []
+        var seen = Set<String>()
+
+        func considerAttributes(_ attrs: String) {
+            let attrRange = NSRange(attrs.startIndex..., in: attrs)
+            guard let srcMatch = htmlSrcAttrRegex?.firstMatch(in: attrs, range: attrRange),
+                  srcMatch.numberOfRanges > 1,
+                  let srcRange = Range(srcMatch.range(at: 1), in: attrs) else {
+                return
+            }
+            let candidate = normalizedCandidateStreamURL(String(attrs[srcRange]), relativeTo: pageURL)
+            guard isAllowedResolvedStreamURL(candidate),
+                  let url = URL(string: candidate) else {
+                return
+            }
+            let ext = url.pathExtension.lowercased()
+            let hasMediaExt = ["mp4", "m3u8", "webm", "mov", "m4v"].contains(ext)
+            var hasMediaType = false
+            if let typeMatch = htmlTypeAttrRegex?.firstMatch(in: attrs, range: attrRange),
+               typeMatch.numberOfRanges > 1,
+               let typeRange = Range(typeMatch.range(at: 1), in: attrs) {
+                let lowerType = attrs[typeRange].lowercased()
+                hasMediaType = lowerType.hasPrefix("video/") || lowerType.contains("mpegurl")
+            }
+            guard hasMediaExt || hasMediaType,
+                  let stream = capturedStream(url: candidate, frameURL: pageURL.absoluteString, filterAds: true),
+                  seen.insert(stream.url).inserted else {
+                return
+            }
+            results.append(stream)
+        }
+
+        let fullRange = NSRange(html.startIndex..., in: html)
+        for match in videoBlockRegex?.matches(in: html, range: fullRange) ?? [] {
+            if match.numberOfRanges > 1, let attrsRange = Range(match.range(at: 1), in: html) {
+                considerAttributes(String(html[attrsRange]))
+            }
+            if match.numberOfRanges > 2, let bodyRange = Range(match.range(at: 2), in: html) {
+                let body = String(html[bodyRange])
+                let bodyRangeNS = NSRange(body.startIndex..., in: body)
+                for sourceMatch in sourceTagRegex?.matches(in: body, range: bodyRangeNS) ?? [] {
+                    if sourceMatch.numberOfRanges > 1, let srcAttrsRange = Range(sourceMatch.range(at: 1), in: body) {
+                        considerAttributes(String(body[srcAttrsRange]))
+                    }
+                }
+            }
+        }
+        for match in selfClosingVideoTagRegex?.matches(in: html, range: fullRange) ?? [] {
+            if match.numberOfRanges > 1, let attrsRange = Range(match.range(at: 1), in: html) {
+                considerAttributes(String(html[attrsRange]))
+            }
+        }
+
+        return results
+    }
 
     /// The id of the page's own video in its SvelteKit data (related videos come first).
     /// Newer scenes use `<digits>-<hash>`, older ones a plain slug; the playback route takes both.
@@ -4446,13 +4617,29 @@ public struct DownloadResult: Sendable {
                 } else {
                     pageFailed = true
                 }
+            } else {
+                // Some domains share a site family name with the playback-route
+                // platform while serving WordPress `<video><source>` markup directly.
+                streams = Self.directVideoElementStreams(html: html, pageURL: pageURL)
             }
             // URLSession reports a cancel as URLError(.cancelled), which reads as "no playlist".
             try Task.checkCancellation()
             if pageFailed && streams.isEmpty {
                 throw YtdlpError.downloadFailed(String(format: LanguageService.s("ytdlp_err_s_page_didn_t_load"), site.name))
             }
-            capture = BrowserCapture(pageHTML: html, streams: streams)
+            if site.source == .playbackRoute, streams.isEmpty, processRunner is DefaultYtdlpProcessRunner {
+                let requestedAt = Date()
+                capture = try await withExclusiveWebKitSession(site: site.host) {
+                    try await captureBrowserStreams(
+                        pageURL: pageURL,
+                        siteHost: site.host,
+                        store: gayteamWebDataStore,
+                        requestedAt: requestedAt
+                    )
+                }
+            } else {
+                capture = BrowserCapture(pageHTML: html, streams: streams)
+            }
         } else {
             guard processRunner is DefaultYtdlpProcessRunner else { throw YtdlpError.cloudflareBlocked }
             let requestedAt = Date()
@@ -4482,6 +4669,7 @@ public struct DownloadResult: Sendable {
         // ad banners, and yt-dlp reports no duration for them, so the check below can't tell.
         let isPlatformAd = { (stream: CapturedStream) in Self.isGFFMediaURL(stream.url) && !isHLS(stream) }
         let candidates = capture.streams.filter { !isPlatformAd($0) }
+        var rejectedURLs = Set<String>()
         for stream in candidates.filter({ !isHLS($0) }) + candidates.filter(isHLS) {
             var args = [path, "--ignore-config", "--dump-json", "--no-playlist", "--no-warnings"]
             // The CDN of the GayForFans platform answers 403 to impersonated requests, so
@@ -4503,16 +4691,22 @@ public struct DownloadResult: Sendable {
             }
             // An ad or a preview: the scene itself runs for many minutes.
             guard let parsed, (parsed.duration ?? .infinity) >= 60 else {
+                rejectedURLs.insert(stream.url)
                 LoggerService.shared.log("[ProtectedSite] stage=stream-probe result=rejected", level: .debug)
                 continue
             }
+            let validListedFormats = listedFormats?.filter { format in
+                guard let manifestUrl = format.manifestUrl else { return true }
+                return !rejectedURLs.contains(manifestUrl)
+            }
+            let resolvedFormats = (validListedFormats?.isEmpty == false) ? validListedFormats : parsed.formats
             var info = MediaInfo(
                 id: url,
                 title: title ?? parsed.title,
                 thumbnail: thumbnail ?? parsed.thumbnail,
                 duration: parsed.duration,
                 uploader: site.name,
-                formats: listedFormats ?? parsed.formats,
+                formats: resolvedFormats,
                 webpageUrl: stream.frameURL,
                 originalUrl: stream.url,
                 formatProtocol: stream.url.contains(".m3u8") ? "m3u8_native" : "https",
@@ -5516,6 +5710,7 @@ public struct DownloadResult: Sendable {
                 let candidate = String(rawPoster[firstHttp.lowerBound...])
                     .replacingOccurrences(of: "\"", with: "")
                     .replacingOccurrences(of: "\\/", with: "/")
+                    .decodingHTMLEntities()
                     .components(separatedBy: " ").first ?? ""
                 if candidate.hasPrefix("http") {
                     thumbnailUrl = candidate
@@ -5536,7 +5731,7 @@ public struct DownloadResult: Sendable {
                        let tempFile = createTempCookiesFileFromHeader(url: embed, cookieHeader: raw) {
                         defer { try? FileManager.default.removeItem(at: tempFile) }
                         var rawEmbedArgs = [ytdlp.path, "--ignore-config", "--dump-pages", "--skip-download", "--no-playlist", "--cookies", tempFile.path]
-                        appendSiteSpecificArgs(for: embed, to: &rawEmbedArgs)
+                        appendSiteSpecificArgs(for: embed, rawUserAgent: rawUserAgent, to: &rawEmbedArgs)
                         rawEmbedArgs.append("--")
                         rawEmbedArgs.append(embed)
 
@@ -5554,7 +5749,10 @@ public struct DownloadResult: Sendable {
                         if let browserName = browser {
                             embedArgs.append(contentsOf: ["--cookies-from-browser", Self.cookiesFromBrowserArgument(for: browserName)])
                         }
-                        appendSiteSpecificArgs(for: embed, to: &embedArgs)
+                        appendSiteSpecificArgs(for: embed, rawUserAgent: rawUserAgent, to: &embedArgs)
+                        if rawUserAgent?.isEmpty != false, browser != nil {
+                            refreshBrowserTransportIdentity(for: embed, args: &embedArgs)
+                        }
                         embedArgs.append("--")
                         embedArgs.append(embed)
 
@@ -5663,9 +5861,10 @@ public struct DownloadResult: Sendable {
         // Shared login navigation/scripts can coexist with a playable full stream.
         // The stream parser excludes previews and thumbnails before accepting media.
         if extractStreamURLFromHTML(html) != nil { return true }
-        let isLoginProtected = html.contains("loginProtected") ||
-                               html.contains("To watch this video please") ||
-                               html.contains("User has been banned")
+        let lower = html.lowercased()
+        let isLoginProtected = lower.contains("loginprotected") ||
+                               lower.contains("to watch this video please") ||
+                               lower.contains("user has been banned")
         return !isLoginProtected && (
             html.contains("hlsAuto") || html.contains("videoPlayerData") ||
             html.contains("sources") || html.contains("playerConfig") ||
@@ -5704,7 +5903,7 @@ public struct DownloadResult: Sendable {
     // The player reads `data-playback` (a route that answers a POST with the
     // CDN playlist) and `data-duration` in seconds.
     nonisolated private static let gffPlaybackRegex = try? NSRegularExpression(
-        pattern: #"data-playback=["'](https://gayforfans\.com/videos/[A-Za-z0-9_-]+/playback)["']"#
+        pattern: #"data-playback=["']((?:https://(?:www\.)?gayforfans\.com)?/videos/[A-Za-z0-9_-]+/playback)["']"#
     )
     nonisolated private static let gffDurationRegex = try? NSRegularExpression(pattern: #"data-duration=["'](\d+)["']"#)
 
@@ -5838,15 +6037,15 @@ public struct DownloadResult: Sendable {
     )
 
     nonisolated private static let starwankStandaloneRegex = try? NSRegularExpression(
-        pattern: "setAttribute\\(['\"]src['\"],\\s*['\"](https?:[^'\"]+)['\"]\\)",
+        pattern: "setAttribute\\(['\"]src['\"],\\s*['\"]((?:https?:)?//[^'\"]+)['\"]\\)",
         options: .caseInsensitive
     )
 
     nonisolated private static let starwankKvsRegexes: [(regex: NSRegularExpression, defaultHeight: Int)] = [
-        ("video_url_fhd\\s*:\\s*['\"](https?:[^'\"]+)['\"]", 1080),
-        ("video_url\\s*:\\s*['\"](https?:[^'\"]+)['\"]", 720),
-        ("video_alt_url2\\s*:\\s*['\"](https?:[^'\"]+)['\"]", 480),
-        ("video_alt_url\\s*:\\s*['\"](https?:[^'\"]+)['\"]", 360)
+        ("video_url_fhd\\s*:\\s*['\"]((?:https?:)?//[^'\"]+)['\"]", 1080),
+        ("video_url\\s*:\\s*['\"]((?:https?:)?//[^'\"]+)['\"]", 720),
+        ("video_alt_url2\\s*:\\s*['\"]((?:https?:)?//[^'\"]+)['\"]", 480),
+        ("video_alt_url\\s*:\\s*['\"]((?:https?:)?//[^'\"]+)['\"]", 360)
     ].compactMap { pattern, height in
         guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return nil }
         return (regex, height)
@@ -5874,10 +6073,11 @@ public struct DownloadResult: Sendable {
         }
 
         guard let candidate = URL(string: rawValue),
-              candidate.scheme == "https" || candidate.scheme == "http",
+              candidate.scheme?.lowercased() == "https",
               isBoyfriendTVURL(rawValue),
               candidate.user == nil,
               candidate.password == nil,
+              ExternalDownloadTargetPolicy.isAllowed(candidate, resolveDNS: false),
               ["mp4", "m3u8"].contains(candidate.pathExtension.lowercased()) else {
             return nil
         }
@@ -6355,10 +6555,9 @@ public struct DownloadResult: Sendable {
     nonisolated static func guywhStreamURL(in html: String) -> String? {
         let range = NSRange(location: 0, length: (html as NSString).length)
         for regex in guywhStreamRegexes {
-            if let match = regex.firstMatch(in: html, options: [], range: range), match.numberOfRanges > 1 {
-                let candidate = (html as NSString).substring(with: match.range(at: 1))
-                    .replacingOccurrences(of: "\\/", with: "/")
-                if candidate.hasPrefix("http") { return candidate }
+            for match in regex.matches(in: html, options: [], range: range) where match.numberOfRanges > 1 {
+                let candidate = normalizedCandidateStreamURL((html as NSString).substring(with: match.range(at: 1)))
+                if Self.isAllowedResolvedStreamURL(candidate) { return candidate }
             }
         }
         return nil
@@ -6426,7 +6625,11 @@ public struct DownloadResult: Sendable {
                   let captured = Range(match.range(at: 1), in: html) else { return nil }
             return String(html[captured])
         }
-        guard let playback = firstCapture(gffPlaybackRegex) else { return nil }
+        guard let rawPlayback = firstCapture(gffPlaybackRegex),
+              let pageBase = URL(string: pageURL),
+              let playbackURL = URL(string: rawPlayback.decodingHTMLEntities(), relativeTo: pageBase)?.absoluteURL,
+              playbackURL.scheme?.lowercased() == "https" else { return nil }
+        let playback = playbackURL.absoluteString
 
         var title = "GayForFans Video"
         for regex in gffTitleRegexes {
@@ -6441,7 +6644,9 @@ public struct DownloadResult: Sendable {
                 }
             }
         }
-        let thumbnail = gffThumbRegexes.lazy.compactMap { firstCapture($0) }.first
+        let thumbnail = gffThumbRegexes.lazy.compactMap { firstCapture($0) }.first.map {
+            $0.replacingOccurrences(of: "\\/", with: "/").decodingHTMLEntities()
+        }
         return GFFExtractedMedia(
             streamURL: playback,
             embedURL: pageURL,
@@ -6792,18 +6997,22 @@ public struct DownloadResult: Sendable {
             ?? []
 
         func splitURLAndPath(fullUrl: String, fallbackPath: String? = nil) -> (url: String, path: String)? {
-            if let u = URL(string: fullUrl), let host = u.host {
-                let scheme = u.scheme ?? "https"
-                let base = "\(scheme)://\(host)"
-                var p = u.path
-                if p.hasPrefix("/") { p.removeFirst() }
-                if !p.isEmpty {
-                    return (base, p)
-                } else if let fallback = fallbackPath, !fallback.isEmpty {
-                    var fb = fallback
-                    if fb.hasPrefix("/") { fb.removeFirst() }
-                    return (base, fb)
-                }
+            guard Self.isAllowedResolvedStreamURL(fullUrl),
+                  let u = URL(string: fullUrl),
+                  let host = u.host,
+                  let scheme = u.scheme?.lowercased() else {
+                return nil
+            }
+            let portSuffix = u.port.map { ":\($0)" } ?? ""
+            let base = "\(scheme)://\(host)\(portSuffix)"
+            var p = u.path
+            if p.hasPrefix("/") { p.removeFirst() }
+            if !p.isEmpty {
+                return (base, p)
+            } else if let fallback = fallbackPath, !fallback.isEmpty {
+                var fb = fallback
+                if fb.hasPrefix("/") { fb.removeFirst() }
+                return (base, fb)
             }
             return nil
         }
@@ -6819,18 +7028,20 @@ public struct DownloadResult: Sendable {
                 // Check direct path & url in raw source (Schema A)
                 if let rawPath = raw["path"] as? String, !rawPath.isEmpty,
                    let rawUrl = raw["url"] as? String, !rawUrl.isEmpty {
+                    guard Self.isAllowedResolvedStreamURL(rawUrl),
+                          let parsed = URL(string: rawUrl),
+                          let host = parsed.host,
+                          let scheme = parsed.scheme?.lowercased() else {
+                        continue
+                    }
                     var path = rawPath
                     if path.hasPrefix("/") { path.removeFirst() }
-                    let sourceUrl: String
-                    if let parsed = URL(string: rawUrl), let host = parsed.host {
-                        sourceUrl = "\(parsed.scheme ?? "https")://\(host)"
-                        if parsed.path.count > 1 && path.isEmpty {
-                            var pp = parsed.path
-                            if pp.hasPrefix("/") { pp.removeFirst() }
-                            path = pp
-                        }
-                    } else {
-                        sourceUrl = rawUrl
+                    let portSuffix = parsed.port.map { ":\($0)" } ?? ""
+                    let sourceUrl = "\(scheme)://\(host)\(portSuffix)"
+                    if parsed.path.count > 1 && path.isEmpty {
+                        var pp = parsed.path
+                        if pp.hasPrefix("/") { pp.removeFirst() }
+                        path = pp
                     }
                     parsedSources.append(BestCamSource(
                         label: label,
@@ -7352,9 +7563,9 @@ public struct DownloadResult: Sendable {
         if let blockRegex = Self.starwankSourceBlockRegex {
             let matches = blockRegex.matches(in: html, options: [], range: htmlRange)
             for m in matches where m.numberOfRanges > 2 {
-                let rawSrc = nsHtml.substring(with: m.range(at: 1)).replacingOccurrences(of: "\\/", with: "/")
+                let rawSrc = normalizedCandidateStreamURL(nsHtml.substring(with: m.range(at: 1)))
                 let rawTitle = nsHtml.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard rawSrc.hasPrefix("http"), seenUrls.insert(rawSrc).inserted else { continue }
+                guard Self.isAllowedResolvedStreamURL(rawSrc), seenUrls.insert(rawSrc).inserted else { continue }
                 let height = Int(rawTitle.replacingOccurrences(of: "p", with: "", options: .caseInsensitive)) ?? 720
                 let label = rawTitle.isEmpty ? "\(height)p" : rawTitle
                 parsedSources.append(StarwankSource(label: label, url: rawSrc, height: height))
@@ -7366,8 +7577,8 @@ public struct DownloadResult: Sendable {
             if let standaloneRegex = Self.starwankStandaloneRegex {
                 let matches = standaloneRegex.matches(in: html, options: [], range: htmlRange)
                 for m in matches where m.numberOfRanges > 1 {
-                    let rawSrc = nsHtml.substring(with: m.range(at: 1)).replacingOccurrences(of: "\\/", with: "/")
-                    guard seenUrls.insert(rawSrc).inserted else { continue }
+                    let rawSrc = normalizedCandidateStreamURL(nsHtml.substring(with: m.range(at: 1)))
+                    guard Self.isAllowedResolvedStreamURL(rawSrc), seenUrls.insert(rawSrc).inserted else { continue }
                     let height: Int
                     if rawSrc.contains("1080") {
                         height = 1080
@@ -7385,11 +7596,11 @@ public struct DownloadResult: Sendable {
             // Pattern 3: KVS player config (video_url, video_alt_url, etc.)
             if parsedSources.isEmpty {
                 for (regex, defaultHeight) in Self.starwankKvsRegexes {
-                    if let match = regex.firstMatch(in: html, options: [], range: htmlRange),
-                       match.numberOfRanges > 1 {
-                        let rawSrc = nsHtml.substring(with: match.range(at: 1)).replacingOccurrences(of: "\\/", with: "/")
-                        if seenUrls.insert(rawSrc).inserted {
+                    for match in regex.matches(in: html, options: [], range: htmlRange) where match.numberOfRanges > 1 {
+                        let rawSrc = normalizedCandidateStreamURL(nsHtml.substring(with: match.range(at: 1)))
+                        if Self.isAllowedResolvedStreamURL(rawSrc), seenUrls.insert(rawSrc).inserted {
                             parsedSources.append(StarwankSource(label: "\(defaultHeight)p", url: rawSrc, height: defaultHeight))
+                            break
                         }
                     }
                 }
@@ -7487,10 +7698,8 @@ public struct DownloadResult: Sendable {
 
         // Pattern 1: Playerjs file:"..." with [720p]url,[480p]url or url.m3u8 or url.mp4
         for regex in pussyspaceFileRegexes {
-            if let match = regex.firstMatch(in: streamContent, options: [], range: streamRange),
-               match.numberOfRanges > 1 {
-                let fileRaw = streamNs.substring(with: match.range(at: 1))
-                    .replacingOccurrences(of: "\\/", with: "/")
+            for match in regex.matches(in: streamContent, options: [], range: streamRange) where match.numberOfRanges > 1 {
+                let fileRaw = normalizedCandidateStreamURL(streamNs.substring(with: match.range(at: 1)))
 
                 if fileRaw.contains("[") && fileRaw.contains("p]") {
                     // Split qualities like [240p]url,[480p]url,[720p]url
@@ -7498,9 +7707,9 @@ public struct DownloadResult: Sendable {
                         let qMatches = qRegex.matches(in: fileRaw, options: [], range: NSRange(location: 0, length: (fileRaw as NSString).length))
                         for qm in qMatches where qm.numberOfRanges > 2 {
                             let hStr = (fileRaw as NSString).substring(with: qm.range(at: 1))
-                            let rawUrl = (fileRaw as NSString).substring(with: qm.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+                            let rawUrl = normalizedCandidateStreamURL((fileRaw as NSString).substring(with: qm.range(at: 2)))
                             let height = Int(hStr) ?? 720
-                            if rawUrl.hasPrefix("http"), seenUrls.insert(rawUrl).inserted {
+                            if Self.isAllowedResolvedStreamURL(rawUrl), seenUrls.insert(rawUrl).inserted {
                                 parsedSources.append(PussyspaceSource(label: "\(height)p", url: rawUrl, height: height))
                             }
                         }
@@ -7509,14 +7718,14 @@ public struct DownloadResult: Sendable {
                     // Split urls like "url1.m3u8 or url2.mp4"
                     let parts = fileRaw.components(separatedBy: " or ")
                     for part in parts {
-                        let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard trimmed.hasPrefix("http"), seenUrls.insert(trimmed).inserted else { continue }
+                        let trimmed = normalizedCandidateStreamURL(part)
+                        guard Self.isAllowedResolvedStreamURL(trimmed), seenUrls.insert(trimmed).inserted else { continue }
                         let isHls = trimmed.contains(".m3u8") || trimmed.contains("hls")
                         let height = isHls ? 1080 : 720
                         let label = isHls ? "HLS Auto" : "\(height)p"
                         parsedSources.append(PussyspaceSource(label: label, url: trimmed, height: height))
                     }
-                } else if fileRaw.hasPrefix("http") && seenUrls.insert(fileRaw).inserted {
+                } else if Self.isAllowedResolvedStreamURL(fileRaw) && seenUrls.insert(fileRaw).inserted {
                     let isHls = fileRaw.contains(".m3u8") || fileRaw.contains("hls")
                     let height = isHls ? 1080 : 720
                     let label = isHls ? "HLS Auto" : "\(height)p"
@@ -7524,14 +7733,15 @@ public struct DownloadResult: Sendable {
                 }
                 if !parsedSources.isEmpty { break }
             }
+            if !parsedSources.isEmpty { break }
         }
 
         // Pattern 2: reversebuffer URLs directly in HTML/JS
         if parsedSources.isEmpty, let bufRegex = Self.pussyspaceBufferRegex {
             let matches = bufRegex.matches(in: streamContent, options: [], range: streamRange)
             for m in matches where m.numberOfRanges > 1 {
-                let rawUrl = streamNs.substring(with: m.range(at: 1)).replacingOccurrences(of: "\\/", with: "/")
-                guard seenUrls.insert(rawUrl).inserted else { continue }
+                let rawUrl = normalizedCandidateStreamURL(streamNs.substring(with: m.range(at: 1)))
+                guard Self.isAllowedResolvedStreamURL(rawUrl), seenUrls.insert(rawUrl).inserted else { continue }
                 let isHls = rawUrl.contains(".m3u8") || rawUrl.contains("hls")
                 let height = isHls ? 1080 : 720
                 let label = isHls ? "HLS Auto" : "\(height)p"
@@ -7585,6 +7795,8 @@ public struct DownloadResult: Sendable {
 
         // 4. Fetch player payload via POST /get/player/{playerType}/
         if let type = playerType, let id = playerId,
+           !type.isEmpty,
+           type.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }),
            let host = pageURL.host,
            let playerURL = URL(string: "\(pageURL.scheme ?? "https")://\(host)/get/player/\(type)/") {
             var playerReq = URLRequest(url: playerURL)
@@ -7597,7 +7809,9 @@ public struct DownloadResult: Sendable {
             if let raw = rawCookies, !raw.isEmpty {
                 playerReq.setValue(raw, forHTTPHeaderField: "Cookie")
             }
-            playerReq.httpBody = "id=\(id)".data(using: .utf8)
+            let formAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+            let encodedId = id.addingPercentEncoding(withAllowedCharacters: formAllowed) ?? ""
+            playerReq.httpBody = "id=\(encodedId)".data(using: .utf8)
 
             if let (data, response) = try? await EgressBoundary.session.boundedData(for: playerReq),
                let httpResponse = response as? HTTPURLResponse,
@@ -8731,7 +8945,7 @@ public struct DownloadResult: Sendable {
         // dropped option under a new name.
         removingRestrictedArguments(arguments, options: [
             "-P", "--paths", "-o", "--output", "--config-locations", "--exec", "--exec-before-download",
-            "--netrc-cmd", "--alias"
+            "--netrc-cmd", "--alias", "--enable-file-urls"
         ])
     }
 
@@ -8809,7 +9023,8 @@ public struct DownloadResult: Sendable {
             "--proxy", "--geo-verification-proxy", "--downloader", "--downloader-args",
             "--external-downloader", "--external-downloader-args", "--config-locations", "--no-config-locations",
             "--exec", "--exec-before-download", "--postprocessor-args", "--ppa",
-            "--use-postprocessor", "--plugin-dirs", "--js-runtimes", "--remote-components", "--ffmpeg-location"
+            "--use-postprocessor", "--plugin-dirs", "--js-runtimes", "--remote-components", "--ffmpeg-location",
+            "--enable-file-urls", "--load-info-json"
         ])
     }
 

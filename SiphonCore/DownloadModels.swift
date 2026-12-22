@@ -173,9 +173,16 @@ public enum DownloadURLValidator {
         guard !trimmed.isEmpty else { return .empty }
 
         var normalized = trimmed
-        if !normalized.lowercased().hasPrefix("http://") && !normalized.lowercased().hasPrefix("https://") {
+        let lowered = normalized.lowercased()
+        if !lowered.hasPrefix("http://") && !lowered.hasPrefix("https://") {
+            // Schemes may contain dots, so digits after the colon mean host:port, not a scheme.
+            if lowered.range(of: #"^[a-z][a-z0-9+.-]*:(?![0-9]+([/?#]|$))"#, options: .regularExpression) != nil {
+                return .invalidScheme
+            }
             if (normalized.contains(".") || normalized.hasPrefix("[")) && !normalized.contains(" ") {
                 normalized = "https://" + normalized
+                // A bare "user@host" is an email address, not a link.
+                guard URL(string: normalized)?.user == nil else { return .malformed }
             } else {
                 return .malformed
             }

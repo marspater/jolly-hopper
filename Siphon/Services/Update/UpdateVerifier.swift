@@ -113,21 +113,36 @@ public struct UpdateVerifier: Sendable {
         allowAdHoc: Bool = true,
         expectedVersion: String? = nil
     ) throws {
-        guard FileManager.default.fileExists(atPath: bundleURL.path) else {
+        guard FileManager.default.fileExists(atPath: bundleURL.path),
+              let bundleValues = try? bundleURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              bundleValues.isDirectory == true,
+              bundleValues.isSymbolicLink != true else {
             throw UpdateVerificationError.bundleNotFound(bundleURL)
         }
 
-        // 1. Verify bundle identifier
-        guard let bundle = Bundle(url: bundleURL) else {
+        // A symlinked component would let files outside the bundle pass the checks below.
+        for component in ["Contents", "Contents/Info.plist", "Contents/MacOS"] {
+            let path = bundleURL.appendingPathComponent(component).path
+            // attributesOfItem does not follow a final symlink; a missing item fails the checks below.
+            let type = try? FileManager.default.attributesOfItem(atPath: path)[.type] as? FileAttributeType
+            guard type != .typeSymbolicLink else {
+                throw UpdateVerificationError.verificationFailed("App bundle has a symbolic link at \(component)")
+            }
+        }
+
+        // 1. Read Info.plist from disk rather than Bundle(url:), which returns the
+        // cached Bundle.main after an in-place atomic swap of the running app.
+        let infoPlistURL = bundleURL.appendingPathComponent("Contents/Info.plist")
+        guard let infoPlist = try? NSDictionary(contentsOf: infoPlistURL, error: ()) as? [String: Any] else {
             throw UpdateVerificationError.bundleNotFound(bundleURL)
         }
-        let actualBundleID = bundle.bundleIdentifier
+        let actualBundleID = infoPlist["CFBundleIdentifier"] as? String
         guard bundleIDsMatch(actualBundleID, expectedBundleID) else {
             throw UpdateVerificationError.invalidBundleIdentifier(expected: expectedBundleID, actual: actualBundleID)
         }
 
         if let expectedVersion, !expectedVersion.isEmpty {
-            let actualVersion = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+            let actualVersion = infoPlist["CFBundleShortVersionString"] as? String
             guard let actualVersion, strippedVersionPrefix(actualVersion) == strippedVersionPrefix(expectedVersion) else {
                 throw UpdateVerificationError.verificationFailed(
                     "App version \(actualVersion ?? "nil") does not match release version \(expectedVersion)"
@@ -137,14 +152,21 @@ public struct UpdateVerifier: Sendable {
 
         // 2. Verify the main executable exists and runs on this architecture.
         // A bundle without one would replace a working install with an app that cannot launch.
-        guard let executableURL = bundle.executableURL,
-              executableURL.standardizedFileURL.path.hasPrefix(bundleURL.standardizedFileURL.path + "/"),
+        guard let executableName = infoPlist["CFBundleExecutable"] as? String,
+              !executableName.isEmpty,
+              !executableName.contains("/"),
+              executableName != ".",
+              executableName != ".." else {
+            throw UpdateVerificationError.verificationFailed("App bundle has no executable main binary")
+        }
+        let executableURL = bundleURL.appendingPathComponent("Contents/MacOS").appendingPathComponent(executableName)
+        guard executableURL.standardizedFileURL.path.hasPrefix(bundleURL.standardizedFileURL.path + "/"),
               let values = try? executableURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
               values.isRegularFile == true, values.isSymbolicLink != true,
               FileManager.default.isExecutableFile(atPath: executableURL.path) else {
             throw UpdateVerificationError.verificationFailed("App bundle has no executable main binary")
         }
-        guard let archs = bundle.executableArchitectures else {
+        guard let archs = CFBundleCopyExecutableArchitecturesForURL(executableURL as CFURL) as? [NSNumber] else {
             throw UpdateVerificationError.verificationFailed("App executable is not a Mach-O binary")
         }
         let arm64Arch = NSNumber(value: NSBundleExecutableArchitectureARM64)

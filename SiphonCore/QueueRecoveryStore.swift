@@ -235,11 +235,8 @@ public final class QueueRecoveryStore {
     private func copySnapshot(toBackup suffix: String) {
         let backup = fileURL.appendingPathExtension(suffix)
         do {
-            if fileManager.fileExists(atPath: backup.path) {
-                try fileManager.removeItem(at: backup)
-            }
-            try fileManager.copyItem(at: fileURL, to: backup)
-            try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.path)
+            let data = try Data(contentsOf: fileURL)
+            try writeAtomically(data: data, to: backup)
         } catch {
             log("Failed to back up queue recovery snapshot: \(error.localizedDescription)", .error)
         }
@@ -266,7 +263,19 @@ public final class QueueRecoveryStore {
             try fileManager.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
         let data = try JSONEncoder().encode(snapshot)
-        try data.write(to: fileURL, options: .atomic)
-        try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        try writeAtomically(data: data, to: fileURL)
+    }
+
+    private func writeAtomically(data: Data, to destination: URL) throws {
+        let tempURL = destination.deletingLastPathComponent()
+            .appendingPathComponent(".\(destination.lastPathComponent).tmp-\(UUID().uuidString)")
+        guard fileManager.createFile(atPath: tempURL.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: tempURL.path])
+        }
+        if rename(tempURL.path, destination.path) != 0 {
+            let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+            try? fileManager.removeItem(at: tempURL)
+            throw POSIXError(code)
+        }
     }
 }

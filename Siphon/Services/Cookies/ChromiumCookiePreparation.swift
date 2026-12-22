@@ -16,7 +16,8 @@ extension ChromiumCookieReader {
         guard browserArg == "helium" || browserArg == "chromium-based" || browserArg == "arc" else {
             return (args, nil)
         }
-        guard let target = args.last.flatMap(URL.init(string:)), ["http", "https"].contains(target.scheme) else {
+        guard let target = args.last.flatMap(URL.init(string:)),
+              let scheme = target.scheme?.lowercased(), ["http", "https"].contains(scheme) else {
             throw failure("Missing HTTP target for cookie extraction.")
         }
         let root: URL

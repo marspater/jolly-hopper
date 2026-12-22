@@ -50,7 +50,7 @@ async function reconcileDeepLinkTabs(closeAll = false) {
         await Promise.all(Object.entries(records).map(async ([key, record]) => {
             if (!key.startsWith(DEEP_LINK_TAB_PREFIX)) return;
             const tabId = Number(key.slice(DEEP_LINK_TAB_PREFIX.length));
-            if (!Number.isInteger(tabId) || !Number.isFinite(record.deadline)) return;
+            if (!Number.isInteger(tabId) || !record || typeof record !== "object" || !Number.isFinite(record.deadline)) return;
             if (closeAll || record.deadline <= Date.now()) {
                 await closeDeepLinkTab(tabId, record);
             } else {

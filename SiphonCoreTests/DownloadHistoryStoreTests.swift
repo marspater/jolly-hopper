@@ -5,6 +5,7 @@
 
 import XCTest
 import Testing
+import os
 @testable import SiphonCore
 
 @MainActor
@@ -73,6 +74,7 @@ final class DownloadHistoryStoreTests: XCTestCase {
         )
         download.log = "failed https://cdn.example.com/master.m3u8?token=secret_token&expires=999"
         download.errorMessage = "request token=another_secret"
+        download.thumbnailURL = URL(string: "https://cdn.example.com/thumb.jpg?token=thumb_secret")
 
         let historic = HistoricDownload(download: download)
 
@@ -81,6 +83,7 @@ final class DownloadHistoryStoreTests: XCTestCase {
         XCTAssertNil(historic.options.browserCookieSource)
         XCTAssertNil(historic.browserCookieSource)
         XCTAssertNil(historic.options.additionalArguments)
+        XCTAssertNil(historic.thumbnailURL)
         XCTAssertFalse(historic.log.contains("secret_token"))
         XCTAssertFalse(historic.log.contains("expires=999"))
         XCTAssertFalse(historic.errorMessage?.contains("another_secret") == true)
@@ -118,6 +121,19 @@ final class DownloadHistoryStoreTests: XCTestCase {
         let loaded = store.loadHistory()
         XCTAssertEqual(loaded.count, 1)
         XCTAssertEqual(loaded.first?.title, "Valid")
+    }
+
+    func testNonArrayHistoryJSONLogsWarning() {
+        let key = "test_history_non_array"
+        let logged = OSAllocatedUnfairLock<[(String, CoreLogLevel)]>(initialState: [])
+        let store = DownloadHistoryStore(userDefaults: testDefaults, historyKey: key) { message, level in
+            logged.withLock { $0.append((message, level)) }
+        }
+        testDefaults.set(Data(#"{"unexpected":"object"}"#.utf8), forKey: key)
+
+        let loaded = store.loadHistory()
+        XCTAssertTrue(loaded.isEmpty)
+        XCTAssertTrue(logged.withLock { $0.contains { $0.1 == .warning } })
     }
 
     func testRestoreDownloadsDeduplication() {

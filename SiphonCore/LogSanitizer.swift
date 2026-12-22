@@ -21,7 +21,7 @@ public enum LogSanitizer {
 
     private static let exportAuthRegex = try? NSRegularExpression(pattern: "(?i)(Authorization:\\s*)[^\\r\\n]+", options: [])
     private static let exportCookieHeaderRegex = try? NSRegularExpression(pattern: "(?i)((?:set-)?cookie:\\s*)[^\r\n]+", options: [])
-    private static let exportKeyHeaderRegex = try? NSRegularExpression(pattern: "(?i)((?:x-[a-z0-9\\-]*api-key|x-[a-z0-9\\-]*token|x-[a-z0-9\\-]*auth[a-z0-9\\-]*):\\s*)[^\\s\\r\\n]+", options: [])
+    private static let exportKeyHeaderRegex = try? NSRegularExpression(pattern: "(?i)((?:x-[a-z0-9\\-]*api-key|x-[a-z0-9\\-]*token|x-[a-z0-9\\-]*auth[a-z0-9\\-]*):\\s*)(?:(?:bearer|basic|token)\\s+)?[^\\s\\r\\n]+", options: [])
     private static let exportSecretQueryRegex = try? NSRegularExpression(pattern: "(?i)([?&](?:token|auth|key|api_key|password|pass|secret|sig|signature|access_token|session|sessionid|sess|jwt|apikey|private_key|client_secret|pcode|oauth_token)=)[^&\\s\\r\\n]+", options: [])
     private static let exportHomeDirRegex = try? NSRegularExpression(pattern: #"[/\\]Users[/\\]([a-zA-Z0-9._-]+)[/\\]"#, options: []) // NOSONAR
 
@@ -81,7 +81,19 @@ public enum LogSanitizer {
     public static func sanitizeURLForLog(_ urlString: String) -> String {
         // Unparseable (e.g. a URL sliced out of a longer argument): still drop
         // the query and fragment, which carry tokens and signatures.
-        guard let url = URL(string: urlString) else { return String(urlString.prefix { $0 != "?" && $0 != "#" }) }
+        guard let url = URL(string: urlString) else {
+            let withoutQueryOrFragment = String(urlString.prefix { $0 != "?" && $0 != "#" })
+            if let schemeEnd = withoutQueryOrFragment.range(of: "://") {
+                let afterScheme = withoutQueryOrFragment[schemeEnd.upperBound...]
+                let authorityEnd = afterScheme.firstIndex(of: "/") ?? afterScheme.endIndex
+                let authority = afterScheme[..<authorityEnd]
+                if let atIndex = authority.lastIndex(of: "@") {
+                    let hostStart = afterScheme.index(after: atIndex)
+                    return String(withoutQueryOrFragment[..<schemeEnd.upperBound]) + String(afterScheme[hostStart...])
+                }
+            }
+            return withoutQueryOrFragment
+        }
         var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         components?.query = nil
         components?.fragment = nil

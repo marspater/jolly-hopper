@@ -575,8 +575,8 @@ extension DownloadExecutor {
             eventCoalescer?.flushRemaining()
             if download.status == .stopped || download.status == .paused || Task.isCancelled {
                 LoggerService.shared.log("Download stopped or paused by user (\(LoggerService.sanitizeURLForLog(download.url)))", level: .info)
-                download.diagnostics.exitStatus = LanguageService.s("diag_exit_stopped")
                 if download.status == .stopped {
+                    download.diagnostics.exitStatus = LanguageService.s("diag_exit_stopped")
                     if download.title.isEmpty || download.title == Download.fetchingPlaceholder {
                         download.title = download.displayTitle
                     }
@@ -682,7 +682,13 @@ extension DownloadExecutor {
         guard line.hasPrefix(marker) else { return nil }
         let path = line.dropFirst(marker.count).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !path.isEmpty else { return nil }
-        return path.hasPrefix("/") ? URL(fileURLWithPath: path) : saveFolder.appendingPathComponent(path)
+        let candidate = path.hasPrefix("/") ? URL(fileURLWithPath: path) : saveFolder.appendingPathComponent(path)
+        let resolved = candidate.standardizedFileURL.resolvingSymlinksInPath()
+        guard YtdlpService.isPathContained(targetURL: resolved, inside: saveFolder),
+              YtdlpService.isMediaFilePath(resolved.path) else {
+            return nil
+        }
+        return resolved
     }
 
     /// Remembers a finished file, and which file it is, so a resume after a

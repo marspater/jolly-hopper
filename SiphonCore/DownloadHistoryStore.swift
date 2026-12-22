@@ -30,7 +30,10 @@ public final class DownloadHistoryStore {
         // Fallback path: If batch decoding fails (e.g. malformed or corrupted entry),
         // deserialize item-by-item to salvage valid history items and purge bad ones.
         do {
-            guard let rawItems = try JSONSerialization.jsonObject(with: data) as? [Any] else { return [] }
+            guard let rawItems = try JSONSerialization.jsonObject(with: data) as? [Any] else {
+                log("Failed to restore download history: unexpected JSON root type.", .warning)
+                return []
+            }
             var decoded: [HistoricDownload] = []
             var skippedCount = 0
             decoded.reserveCapacity(rawItems.count)

@@ -41,6 +41,7 @@ class DownloadManager: ObservableObject {
     }
 
     private var isProcessingQueue = false
+    private var isBatchStopping = false
     var languageService: LanguageService?
 
     /// The native TestDebug/TestRelease app has its own per-run recovery root.
@@ -348,7 +349,7 @@ class DownloadManager: ObservableObject {
 
     /// Event-driven queue dispatcher: schedules queued downloads whenever a concurrent slot becomes available.
     func processQueue() {
-        guard !isShuttingDown else { return }
+        guard !isShuttingDown, !isBatchStopping else { return }
         guard !ytdlpService.isUpdating, !ytdlpService.queueWaitsForInitialSetup else { return }
         guard !isProcessingQueue else { return }
         isProcessingQueue = true
@@ -570,9 +571,11 @@ class DownloadManager: ObservableObject {
         let queuedToStop = downloads.filter {
             $0.status == .queued || (!preservePaused && $0.status == .paused)
         }
+        isBatchStopping = true
         for download in downloadingDownloads + queuedToStop {
             stopDownload(download, suppressNotification: suppressNotification, skipSaveAndBroadcast: true)
         }
+        isBatchStopping = false
         if preservePaused {
             for download in downloads where download.status == .paused {
                 addToHistory(download, skipSave: true)
@@ -599,6 +602,7 @@ class DownloadManager: ObservableObject {
         let itemIds = Set(items.lazy.map(\.id))
 
         // Bolt Performance Optimization: Batch array mutations and broadcast once
+        isBatchStopping = true
         for item in items {
             if item.status == .downloading || item.status == .fetching || item.status == .processing || item.status == .queued || item.status == .paused {
                 stopDownload(item, suppressNotification: true, skipSaveAndBroadcast: true)
@@ -607,12 +611,14 @@ class DownloadManager: ObservableObject {
                 DownloadExecutor.cleanupTemporaryFiles(for: item)
             }
         }
+        isBatchStopping = false
 
         downloads.removeAll { itemIds.contains($0.id) }
         history.removeAll { itemIds.contains($0.id) }
         objectWillChange.send()
         saveHistory()
         persistQueueRecoveryState()
+        processQueue()
     }
 
     func removeDownload(_ download: Download) {

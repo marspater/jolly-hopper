@@ -12,10 +12,12 @@ import SiphonCore
 public final class DownloadProcessController: @unchecked Sendable {
     private var internalLifecycle: ProcessLifecycleState = .created
     private var activeProcess: Process?
+    private var activeProcessStartTime: UInt64?
     private var wasCancelled: Bool = false
     /// Process group of an exited process whose descendants still hold its
     /// output pipes. A group id stays reserved while any member is alive.
     private var drainingProcessGroup: pid_t = 0
+    private var drainingGroupStartTime: UInt64?
     private let lock = NSLock()
 
     private struct WeakController: @unchecked Sendable {
@@ -54,19 +56,62 @@ public final class DownloadProcessController: @unchecked Sendable {
     /// output pipes; a cancel until `endDrain()` stops it. Recording it in the same
     /// step as the exit leaves no window where a cancel sees neither the process
     /// nor the group, and a cancel that arrived just before the exit stops it now.
+    private static func processGroupPIDs(for pgid: pid_t) -> [pid_t] {
+        guard pgid > 1 else { return [] }
+        let byteCount = proc_listpids(UInt32(PROC_PGRP_ONLY), UInt32(pgid), nil, 0)
+        guard byteCount > 0 else { return [] }
+        var pids = [pid_t](repeating: 0, count: Int(byteCount) / MemoryLayout<pid_t>.size)
+        let actualBytes = proc_listpids(UInt32(PROC_PGRP_ONLY), UInt32(pgid), &pids, byteCount)
+        guard actualBytes > 0 else { return [] }
+        return pids.prefix(Int(actualBytes) / MemoryLayout<pid_t>.size).filter { $0 > 0 }
+    }
+
+    /// Signals a draining process group only if it still appears to be our own
+    /// group and not a reused PID belonging to an unrelated leader.
+    static func signalDrainingGroup(_ group: pid_t, leaderStartTime: UInt64?, _ sig: Int32) {
+        guard group > 1, group != getpgrp() else { return }
+        let members = processGroupPIDs(for: group)
+        guard !members.isEmpty else { return }
+        if let leaderStartTime,
+           let currentLeaderStart = processStartTime(group),
+           currentLeaderStart != leaderStartTime {
+            return
+        }
+        let uid = getuid()
+        let hasOwnedMember = members.contains { pid in
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+            return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size && info.pbi_uid == uid
+        }
+        guard hasOwnedMember else { return }
+        kill(-group, sig)
+    }
+
+    var drainingLeaderStartTime: UInt64? {
+        lock.withLock { drainingGroupStartTime ?? activeProcessStartTime }
+    }
+
     public func transitionToTerminated(
         exitCode: Int32,
         reason: Process.TerminationReason,
         drainingProcessGroup group: pid_t = 0
     ) {
+        let shouldKill: Bool
+        let leaderStart: UInt64?
         lock.lock()
-        defer { lock.unlock() }
+        leaderStart = activeProcessStartTime
         activeProcess = nil
+        activeProcessStartTime = nil
         internalLifecycle = .terminated(exitCode: exitCode, reason: reason)
         drainingProcessGroup = group
+        drainingGroupStartTime = group > 0 ? leaderStart : nil
         // Still running for quit-time cancellation while the group drains.
         setRunning(group > 0)
-        if wasCancelled && group > 0 { kill(-group, SIGKILL) }
+        shouldKill = wasCancelled && group > 0
+        lock.unlock()
+        if shouldKill {
+            Self.signalDrainingGroup(group, leaderStartTime: leaderStart, SIGKILL)
+        }
     }
 
     private static func getDescendantPIDs(for parentPID: pid_t) -> [pid_t] {
@@ -162,7 +207,8 @@ public final class DownloadProcessController: @unchecked Sendable {
             // Also signal process group if distinct from main process group and verified as group leader
             let pgid = getpgid(resolvedPID)
             let appPgrp = getpgrp()
-            if pgid > 0 && pgid == resolvedPID && pgid != appPgrp {
+            if let rootStart, processStartTime(resolvedPID) == rootStart,
+               pgid > 0 && pgid == resolvedPID && pgid != appPgrp {
                 kill(-pgid, SIGTERM)
             }
         }
@@ -242,12 +288,14 @@ public final class DownloadProcessController: @unchecked Sendable {
         do {
             try proc.run()
             let pid = proc.processIdentifier
+            activeProcessStartTime = Self.processStartTime(pid)
             internalLifecycle = .running(pid: pid)
             lock.unlock()
         } catch {
             setRunning(false)
             internalLifecycle = .failed(error.localizedDescription)
             activeProcess = nil
+            activeProcessStartTime = nil
             lock.unlock()
             throw error
         }
@@ -261,6 +309,7 @@ public final class DownloadProcessController: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         activeProcess = nil
+        activeProcessStartTime = nil
         switch internalLifecycle {
         case .running:
             internalLifecycle = .created
@@ -270,7 +319,10 @@ public final class DownloadProcessController: @unchecked Sendable {
     }
 
     func endDrain() {
-        lock.withLock { drainingProcessGroup = 0 }
+        lock.withLock {
+            drainingProcessGroup = 0
+            drainingGroupStartTime = nil
+        }
         setRunning(false)
     }
 
@@ -286,8 +338,9 @@ public final class DownloadProcessController: @unchecked Sendable {
             return
         case .terminated:
             let group = drainingProcessGroup
+            let leaderStart = drainingGroupStartTime
             lock.unlock()
-            if group > 0 { kill(-group, SIGKILL) }
+            if group > 0 { Self.signalDrainingGroup(group, leaderStartTime: leaderStart, SIGKILL) }
             return
         case .created, .failed:
             internalLifecycle = .cancelling(pid: 0)
@@ -442,12 +495,12 @@ public struct DefaultYtdlpProcessRunner: YtdlpProcessRunning {
     }
 
     /// Stops descendants still holding the output pipes after the process exited.
-    static func stopOutputHolders(processGroup: pid_t) {
+    static func stopOutputHolders(processGroup: pid_t, leaderStartTime: UInt64? = nil) {
         Task { @MainActor in
             LoggerService.shared.log("A background process kept subprocess output open after exit; stopping its process group.", level: .warning)
         }
         if processGroup > 0 {
-            kill(-processGroup, SIGKILL)
+            DownloadProcessController.signalDrainingGroup(processGroup, leaderStartTime: leaderStartTime, SIGKILL)
         }
     }
 
@@ -528,10 +581,11 @@ public struct DefaultYtdlpProcessRunner: YtdlpProcessRunning {
             }
 
             let outputBuffer = ThreadSafeDataBuffer()
+            let overflowTriggered = OSAllocatedUnfairLock<Bool>(initialState: false)
             // Finished once the reader sees EOF. Clearing the handler on exit instead
             // would race an invocation that already took the last chunk.
             let outputDrained = StreamDrainBarrier(streams: 1)
-            pipe.fileHandleForReading.readabilityHandler = { [weak process] handle in
+            pipe.fileHandleForReading.readabilityHandler = { handle in
                 let data = handle.availableData
                 guard !data.isEmpty else {
                     handle.readabilityHandler = nil
@@ -542,8 +596,16 @@ public struct DefaultYtdlpProcessRunner: YtdlpProcessRunning {
                     return
                 }
                 if !outputBuffer.append(data) {
-                    // The whole tree: its children would otherwise keep the pipe open.
-                    DownloadProcessController.terminateProcessTree(process)
+                    let shouldCancel = overflowTriggered.withLock { triggered in
+                        if triggered { return false }
+                        triggered = true
+                        return true
+                    }
+                    if shouldCancel {
+                        // Cancel asynchronously via controller so live processes and
+                        // draining child groups are both stopped without blocking reads.
+                        controller.cancel()
+                    }
                 }
             }
 
@@ -553,11 +615,12 @@ public struct DefaultYtdlpProcessRunner: YtdlpProcessRunning {
                 let exitCode = proc.terminationStatus
                 let reason = proc.terminationReason
                 let processGroup = Self.ownedProcessGroup(of: proc)
+                let leaderStartTime = controller.drainingLeaderStartTime
                 // First: a controller left in .running would signal the stale PID on
                 // a later cancel, after the OS may reuse it, and miss the pipe holders.
                 controller.transitionToTerminated(exitCode: exitCode, reason: reason, drainingProcessGroup: processGroup)
                 outputDrained.whenDrained(within: drainTimeout, onTimeout: {
-                    Self.stopOutputHolders(processGroup: processGroup)
+                    Self.stopOutputHolders(processGroup: processGroup, leaderStartTime: leaderStartTime)
                     pipe.fileHandleForReading.readabilityHandler = nil
                 }, {
                     controller.endDrain()
@@ -569,7 +632,7 @@ public struct DefaultYtdlpProcessRunner: YtdlpProcessRunning {
 
                     let output = outputBuffer.getString()
 
-                    if Task.isCancelled || controller.isCancelled {
+                    if controller.isCancelled {
                         safeContinuation.resume(throwing: YtdlpError.downloadFailed("Command was cancelled."))
                     } else if reason == .uncaughtSignal {
                         safeContinuation.resume(throwing: YtdlpError.commandFailed("Process terminated unexpectedly with signal \(exitCode).\n" + output))
@@ -928,9 +991,10 @@ public struct DefaultYtdlpProcessRunner: YtdlpProcessRunning {
                 let exitCode = proc.terminationStatus
                 let reason = proc.terminationReason
                 let processGroup = Self.ownedProcessGroup(of: proc)
+                let leaderStartTime = controller.drainingLeaderStartTime
                 controller.transitionToTerminated(exitCode: exitCode, reason: reason, drainingProcessGroup: processGroup)
                 streamsDrained.whenDrained(within: drainTimeout, onTimeout: {
-                    Self.stopOutputHolders(processGroup: processGroup)
+                    Self.stopOutputHolders(processGroup: processGroup, leaderStartTime: leaderStartTime)
                     outputPipe.fileHandleForReading.readabilityHandler = nil
                     errorPipe.fileHandleForReading.readabilityHandler = nil
                 }) {
@@ -942,7 +1006,7 @@ public struct DefaultYtdlpProcessRunner: YtdlpProcessRunning {
                     // handles close on release, never under an in-flight read.
 
                     // If user requested cancellation or process was terminated via signal, resume with appropriate error
-                    if Task.isCancelled || controller.isCancelled {
+                    if controller.isCancelled {
                         safeContinuation.resume(throwing: YtdlpError.downloadFailed("Download was stopped."))
                         return
                     }

@@ -467,4 +467,24 @@ final class DownloadModelTests: XCTestCase {
         XCTAssertEqual(try decoder.decode(DownloadStatus.self, from: Data(#""Tamamlandı""#.utf8)), .completed)
         XCTAssertThrowsError(try decoder.decode(DownloadStatus.self, from: Data(#""nonsense""#.utf8)))
     }
+
+    func testURLValidatorRejectsNonHTTPExplicitSchemes() {
+        XCTAssertEqual(DownloadURLValidator.validate("ftp://example.com/file.mp4"), .invalidScheme)
+        XCTAssertEqual(DownloadURLValidator.validate("file:///etc/passwd"), .invalidScheme)
+        XCTAssertEqual(DownloadURLValidator.validate("siphon://download?url=https://example.com/v"), .invalidScheme)
+        for input in ["mailto:user@example.com", "magnet:?xt=urn:btih:abc.def", "urn:example:resource",
+                      "data:text/plain,hello", "tel:555.1234", "user:pass@example.com/v"] {
+            XCTAssertEqual(DownloadURLValidator.validate(input), .invalidScheme, input)
+        }
+        XCTAssertEqual(DownloadURLValidator.validate("user@example.com"), .malformed)
+        for input in ["example.com/video", "example.com:8080/video", "example.com:8080", "example.com:8080?v=1",
+                      "example.com/@user", "example.com/a:b?u=http://x.y"] {
+            guard case .valid(let url, let normalized) = DownloadURLValidator.validate(input) else {
+                XCTFail("Expected \(input) to normalize to https://")
+                continue
+            }
+            XCTAssertEqual(normalized, "https://" + input)
+            XCTAssertNil(url.user, input)
+        }
+    }
 }

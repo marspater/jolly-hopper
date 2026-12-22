@@ -1051,12 +1051,22 @@ struct PreferencesView: View {
         }
     }
 
+    private var browserCookieOptions: [(value: String, title: String)] {
+        var options = [(value: "none", title: languageService.s("none"))]
+            + installedBrowsers.map { browser in (value: browser.id, title: browser.displayName) }
+        if browserForCookies != "none",
+           !options.contains(where: { $0.value == browserForCookies }) {
+            let fallbackTitle = SupportedBrowser(rawValue: browserForCookies)?.displayName ?? browserForCookies
+            options.append((value: browserForCookies, title: fallbackTitle))
+        }
+        return options
+    }
+
     private var browserCookiesSection: some View {
         Section(siphonHeader: languageService.s("browser_cookies")) {
             SiphonMenuPicker(
                 languageService.s("browser"), selection: $browserForCookies,
-                options: [(value: "none", title: languageService.s("none"))]
-                    + installedBrowsers.map { browser in (value: browser.id, title: browser.displayName) }
+                options: browserCookieOptions
             )
             .accessibilityLabel(languageService.s("browser_cookies"))
 
