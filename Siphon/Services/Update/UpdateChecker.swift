@@ -38,6 +38,7 @@ public final class UpdateChecker: ObservableObject {
     public var requireSignedManifest: Bool
     private var updateOperationID: UUID?
     private var isCheckingAutomatically = false
+    private var manualCheckCount = 0
     var isInstallPendingOrRunning: Bool { updateOperationID != nil || needsRestart }
     /// The launch check waits for the network (a login item can start before it is
     /// up) instead of failing at once; a manual check keeps the shared session.
@@ -139,9 +140,13 @@ public final class UpdateChecker: ObservableObject {
         if manual {
             isChecking = true
             checkError = nil
+            manualCheckCount += 1
         } else {
             isCheckingAutomatically = true
         }
+        let manualChecksAtStart = manualCheckCount
+        // A manual check started while the launch check waited supersedes it.
+        var isSuperseded: Bool { !manual && manualCheckCount != manualChecksAtStart }
         defer {
             if manual { isChecking = false } else { isCheckingAutomatically = false }
         }
@@ -164,7 +169,7 @@ public final class UpdateChecker: ObservableObject {
             let session = manual ? URLSession.shared : Self.launchCheckSession
             let (data, response) = try await session.data(for: request)
             // An install may have started while the launch check was waiting.
-            guard updateOperationID == nil, !needsRestart else { return }
+            guard !isSuperseded, updateOperationID == nil, !needsRestart else { return }
             if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode != 200 {
                 throw NSError(domain: "UpdateChecker", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: "GitHub returned HTTP \(httpResponse.statusCode)"])
             }
@@ -269,7 +274,7 @@ public final class UpdateChecker: ObservableObject {
             LoggerService.shared.log("App update check was cancelled.", level: .debug)
         } catch {
             LoggerService.shared.log("Failed to check for app updates: \(error.localizedDescription)", level: .warning)
-            if latestVersion == nil {
+            if !isSuperseded, latestVersion == nil {
                 latestVersion = currentVersion
             }
             // A failed launch check must not undo what a manual one found meanwhile.
