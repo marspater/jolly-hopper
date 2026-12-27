@@ -48,6 +48,7 @@ npm test --prefix server
 node --test scripts/test_chrome_handoff.js
 node --test scripts/test_build_and_run.js
 node scripts/test_capture_original_mp4.js
+node --test scripts/test_verify_deployment.js
 for script in scripts/*.sh; do bash -n "$script"; done
 ```
 

@@ -37,6 +37,17 @@ public final class UpdateChecker: ObservableObject {
     public private(set) var manifestSigURL: URL?
     public var requireSignedManifest: Bool
     private var updateOperationID: UUID?
+    private var isCheckingAutomatically = false
+    private var manualCheckCount = 0
+    var isInstallPendingOrRunning: Bool { updateOperationID != nil || needsRestart }
+    /// The launch check waits for the network (a login item can start before it is
+    /// up) instead of failing at once; a manual check keeps the shared session.
+    private static let launchCheckSession: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.waitsForConnectivity = true
+        configuration.timeoutIntervalForResource = 300
+        return URLSession(configuration: configuration)
+    }()
 
     private let downloader: UpdateDownloader
     private let installer = UpdateInstaller()
@@ -124,10 +135,21 @@ public final class UpdateChecker: ObservableObject {
 
     public func checkForUpdates(manual: Bool = false) async {
         guard !UITestLaunchMode.isActive else { return }
-        guard !isChecking, updateOperationID == nil, !needsRestart else { return }
-        isChecking = true
-        checkError = nil
-        defer { isChecking = false }
+        guard !isChecking, manual || !isCheckingAutomatically, updateOperationID == nil, !needsRestart else { return }
+        // A waiting launch check must not hold isChecking, which blocks a manual one.
+        if manual {
+            isChecking = true
+            checkError = nil
+            manualCheckCount += 1
+        } else {
+            isCheckingAutomatically = true
+        }
+        let manualChecksAtStart = manualCheckCount
+        // A manual check started while the launch check waited supersedes it.
+        var isSuperseded: Bool { !manual && manualCheckCount != manualChecksAtStart }
+        defer {
+            if manual { isChecking = false } else { isCheckingAutomatically = false }
+        }
 
         guard let url = URL(string: "https://api.github.com/repos/\(repoOwner)/\(repoName)/releases/latest") else {
             let message = "Could not construct the GitHub releases URL."
@@ -144,7 +166,10 @@ public final class UpdateChecker: ObservableObject {
         request.setValue("application/vnd.github.v3+json", forHTTPHeaderField: "Accept")
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let session = manual ? URLSession.shared : Self.launchCheckSession
+            let (data, response) = try await session.data(for: request)
+            // An install may have started while the launch check was waiting.
+            guard !isSuperseded, updateOperationID == nil, !needsRestart else { return }
             if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode != 200 {
                 throw NSError(domain: "UpdateChecker", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: "GitHub returned HTTP \(httpResponse.statusCode)"])
             }
@@ -162,6 +187,7 @@ public final class UpdateChecker: ObservableObject {
             let cleanTag = (trimmedTag.hasPrefix("v") || trimmedTag.hasPrefix("V"))
                 ? String(trimmedTag.dropFirst())
                 : trimmedTag
+            checkError = nil
             latestVersion = cleanTag
             hasUpdate = cleanTag.compare(currentVersion, options: .numeric) == .orderedDescending
 
@@ -248,11 +274,12 @@ public final class UpdateChecker: ObservableObject {
             LoggerService.shared.log("App update check was cancelled.", level: .debug)
         } catch {
             LoggerService.shared.log("Failed to check for app updates: \(error.localizedDescription)", level: .warning)
-            if latestVersion == nil {
+            if !isSuperseded, latestVersion == nil {
                 latestVersion = currentVersion
             }
-            hasUpdate = false
+            // A failed launch check must not undo what a manual one found meanwhile.
             if manual {
+                hasUpdate = false
                 checkError = error.localizedDescription
                 NotificationService.shared.sendAppUpdateNotification(
                     title: LanguageService.s("update_check_failed_title"),

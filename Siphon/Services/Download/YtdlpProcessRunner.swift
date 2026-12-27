@@ -368,6 +368,28 @@ public final class DownloadProcessController: @unchecked Sendable {
         }
     }
 
+    /// Stops the current process tree (or its draining group) without recording a
+    /// cancellation, so a later step of the same job can still run.
+    func stopProcessTree() {
+        lock.lock()
+        let process = activeProcess
+        var pid: pid_t = 0
+        if case .running(let running) = internalLifecycle { pid = running }
+        let group = drainingProcessGroup
+        let leaderStart = drainingGroupStartTime
+        lock.unlock()
+
+        if group > 0 {
+            Self.signalDrainingGroup(group, leaderStartTime: leaderStart, SIGKILL)
+        } else if let process, pid > 0 {
+            Self.pendingTerminations.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                Self.terminateProcessTree(process, pid: pid)
+                Self.pendingTerminations.leave()
+            }
+        }
+    }
+
     private static let pendingTerminations = DispatchGroup()
 
     /// Blocks until requested terminations finish. Quit calls this so no
@@ -596,15 +618,14 @@ public struct DefaultYtdlpProcessRunner: YtdlpProcessRunning {
                     return
                 }
                 if !outputBuffer.append(data) {
-                    let shouldCancel = overflowTriggered.withLock { triggered in
+                    let shouldStop = overflowTriggered.withLock { triggered in
                         if triggered { return false }
                         triggered = true
                         return true
                     }
-                    if shouldCancel {
-                        // Cancel asynchronously via controller so live processes and
-                        // draining child groups are both stopped without blocking reads.
-                        controller.cancel()
+                    if shouldStop {
+                        // Not cancel(): that is sticky and would block the job's later steps.
+                        controller.stopProcessTree()
                     }
                 }
             }
@@ -619,6 +640,8 @@ public struct DefaultYtdlpProcessRunner: YtdlpProcessRunning {
                 // First: a controller left in .running would signal the stale PID on
                 // a later cancel, after the OS may reuse it, and miss the pipe holders.
                 controller.transitionToTerminated(exitCode: exitCode, reason: reason, drainingProcessGroup: processGroup)
+                // The overflow may have hit after the exit but before the transition above.
+                if outputBuffer.isOverflow { controller.stopProcessTree() }
                 outputDrained.whenDrained(within: drainTimeout, onTimeout: {
                     Self.stopOutputHolders(processGroup: processGroup, leaderStartTime: leaderStartTime)
                     pipe.fileHandleForReading.readabilityHandler = nil

@@ -70,7 +70,7 @@ xcodebuild test \
   CODE_SIGNING_ALLOWED=NO
 ```
 
-Plans in `Siphon.xcodeproj/xcshareddata/xctestplans/`: `All` (default), `Unit`, `Integration`, `Smoke`, `UI` (opt-in, pops windows), `Conversion`, `Performance` (opt-in). CI (`.github/workflows/swift.yml`) also runs it with `-configuration TestRelease ENABLE_TESTABILITY=YES`; use it when behavior may differ under optimization. Extension, server or script changes mirror `.github/workflows/scripts.yml`: `node --check` on affected JS, `npm test --prefix server`, `node --test scripts/test_chrome_handoff.js`, `node --test scripts/test_build_and_run.js`, `node scripts/test_capture_original_mp4.js`, `bash -n` per shell script. Version changes: `bash scripts/verify_bundle.sh`.
+Plans in `Siphon.xcodeproj/xcshareddata/xctestplans/`: `All` (default), `Unit`, `Integration`, `Smoke`, `UI` (opt-in, pops windows), `Conversion`, `Performance` (opt-in). CI (`.github/workflows/swift.yml`) also runs it with `-configuration TestRelease ENABLE_TESTABILITY=YES`; use it when behavior may differ under optimization. Extension, server or script changes mirror `.github/workflows/scripts.yml`: `node --check` on affected JS, `npm test --prefix server`, `node --test scripts/test_chrome_handoff.js`, `node --test scripts/test_build_and_run.js`, `node scripts/test_capture_original_mp4.js`, `node --test scripts/test_verify_deployment.js`, `bash -n` per shell script. Version changes: `bash scripts/verify_bundle.sh`.
 
 Native validation needs Xcode/macOS SDKs; without them run scripting checks, report builds/tests as not run (`swiftc -parse` is syntax only). Doc-only changes need link and diff checks.
 

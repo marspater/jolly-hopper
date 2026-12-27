@@ -129,14 +129,19 @@ public struct DownloadOptions: Codable, Sendable {
         return options
     }
 
+    /// The language codes in a preset or batch field such as "en, fr".
+    public static func subtitleLanguageCodes(_ text: String) -> [String] {
+        text.split { $0 == "," || $0.isWhitespace }.map(String.init)
+    }
+
     /// The parts of a custom preset that Preferences does not mirror into its
     /// format defaults: subtitles, chapter splitting and SponsorBlock.
     public mutating func applyCustomPresetExtras(_ preset: CustomPreset) {
         // An "embed:" language prefix embeds; otherwise subtitles are a separate file.
         let rawLanguage = preset.subtitleLanguage ?? ""
-        let language = rawLanguage.replacingOccurrences(of: "embed:", with: "")
+        let languages = Self.subtitleLanguageCodes(rawLanguage.replacingOccurrences(of: "embed:", with: ""))
         downloadSubtitles = preset.downloadSubtitles ?? false
-        subtitleLanguages = [language.isEmpty ? "en" : language]
+        subtitleLanguages = languages.isEmpty ? ["en"] : languages
         subtitleFormat = preset.subtitleFormat ?? .srt
         embedSubtitles = downloadSubtitles && rawLanguage.hasPrefix("embed:")
         splitChapters = preset.splitChapters ?? false

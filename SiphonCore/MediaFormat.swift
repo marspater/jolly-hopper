@@ -200,7 +200,7 @@ extension MediaFormat {
         .av1: CodecMarkers(prefixes: ["av01"], substrings: ["av1"])
     ]
 
-    private func codecMatches(_ codec: VideoCodec) -> Bool {
+    public func codecMatches(_ codec: VideoCodec) -> Bool {
         guard let name = vcodec?.lowercased(), let markers = Self.videoCodecMarkers[codec] else { return false }
         return markers.match(name)
     }
