@@ -405,6 +405,8 @@ class YtdlpService: ObservableObject {
     public static let recuBoundaryDataStoreIdentifier = "0C494988-0FFE-497D-904A-DCC4E85842B7"
     public static let gayteamDataStoreIdentifier = "3B8E6C1D-7F2A-4E95-B0C4-9D1A6E5F2C83"
     public static let gayteamBoundaryDataStoreIdentifier = "A4D2F7E9-1C6B-4A38-8E5D-2F9B7C3A6D14"
+    public static let privacyDataStoreIdentifier = "9C4E1A2D-8B6F-4D7E-A3C1-5F8E2B4D9A10"
+    public static let privacyBoundaryDataStoreIdentifier = "2E7B5D9A-4C1F-48A3-9E6B-1D4F8C2A7E35"
 
     // Test seam for WebKit website data store removal.
     var websiteDataStoreRemover: ((UUID) async throws -> Void)?
@@ -450,6 +452,19 @@ class YtdlpService: ObservableObject {
             return WKWebsiteDataStore(forIdentifier: UUID(uuidString: identifier)!)
         }
     }
+    // Persistent, so a privacy.com.br sign-in survives relaunches.
+    // Boundary-enforced jobs keep theirs in a second store, signed in separately.
+    var privacyWebDataStores: [String: WKWebsiteDataStore] = [:]
+    var privacyWebDataStore: WKWebsiteDataStore {
+        webDataStore(in: &privacyWebDataStores) {
+            let identifier = EgressBoundary.proxyURL == nil
+                ? Self.privacyDataStoreIdentifier
+                : Self.privacyBoundaryDataStoreIdentifier
+            return WKWebsiteDataStore(forIdentifier: UUID(uuidString: identifier)!)
+        }
+    }
+    // Test seam for the privacy.com.br WebKit session. Production uses WKWebView.
+    var privacyBrowserSessionLoader: ((URL) async throws -> PrivacyBrowserSession)?
 
     /// Returns false when a store could not be removed. Its data is wiped
     /// through `removeData` first; WebKit refuses to remove a store in use.
@@ -517,6 +532,12 @@ class YtdlpService: ObservableObject {
         await clearWebsiteDataStores(\.gayteamWebDataStores, identifiers: [Self.gayteamDataStoreIdentifier, Self.gayteamBoundaryDataStoreIdentifier], siteName: "gayteam")
     }
 
+    @discardableResult
+    func clearPrivacyWebData() async -> Bool {
+        recentPrivacyMedia.removeAll()
+        return await clearWebsiteDataStores(\.privacyWebDataStores, identifiers: [Self.privacyDataStoreIdentifier, Self.privacyBoundaryDataStoreIdentifier], siteName: "privacy.com.br")
+    }
+
     /// Refuses while a site window is open: WebKit will not remove a store
     /// in use, and clearing under a live sign-in would break that job.
     @discardableResult
@@ -533,7 +554,8 @@ class YtdlpService: ObservableObject {
             let recu = await self.clearRecuWebData()
             let boyfriendTV = await self.clearBoyfriendTVWebData()
             let gayteam = await self.clearGayteamWebData()
-            return recu && boyfriendTV && gayteam
+            let privacy = await self.clearPrivacyWebData()
+            return recu && boyfriendTV && gayteam && privacy
         }
         webDataClearTask = clear
         return await clear.value
@@ -1164,70 +1186,40 @@ class YtdlpService: ObservableObject {
         let allowPhantomJSRetry = options.allowPhantomJSRetry
         if isRecuURL(url) {
             let recuMedia = try await resolveRecuMediaInfo(url: url)
-            var parsedInfo: MediaInfo?
-            var probeArgs = [
-                path,
-                "--ignore-config",
-                "--dump-json",
-                "--no-playlist",
-                "--no-warnings"
-            ]
-            if let userAgent = recuMedia.userAgent, !userAgent.isEmpty {
-                probeArgs.append(contentsOf: ["--user-agent", userAgent])
-            }
-            probeArgs.append(contentsOf: ["--add-header", "Origin:https://recu.me"])
-            probeArgs.append(contentsOf: ["--add-header", "Referer:\(recuMedia.pageURL)"])
-            probeArgs.append(contentsOf: ["--add-header", "Accept:*/*"])
-            probeArgs.append(contentsOf: ["--add-header", "Sec-Fetch-Site:cross-site"])
-            probeArgs.append(contentsOf: ["--add-header", "Sec-Fetch-Mode:cors"])
-            probeArgs.append(contentsOf: ["--add-header", "Sec-Fetch-Dest:empty"])
-            if let proxy = proxy, !proxy.isEmpty {
-                probeArgs.append(contentsOf: ["--proxy", proxy])
-            }
-            probeArgs.append("--")
-            probeArgs.append(recuMedia.playlistURL)
-
-            do {
-                let output = try await runCommand(probeArgs)
-                if let data = output.data(using: .utf8) {
-                    parsedInfo = try? JSONDecoder().decode(MediaInfo.self, from: data)
-                }
-            } catch {
-                if error is CancellationError { throw error }
-                try Task.checkCancellation()
-                LoggerService.shared.log("[ProtectedSite] playlist metadata probe failed; using synthesized HLS metadata", level: .debug)
-            }
-
-            let fallbackFormat = MediaFormat(
-                formatId: "hls",
-                ext: "mp4",
-                resolution: nil,
-                fps: nil,
-                vcodec: nil,
-                acodec: nil,
-                tbr: nil
-            )
-            return MediaInfo(
+            return try await probeSignedHLSPlaylistMediaInfo(
+                path: path,
+                playlistURL: recuMedia.playlistURL,
+                origin: "https://recu.me",
+                referer: recuMedia.pageURL,
+                userAgent: recuMedia.userAgent,
+                extraHeaderArgs: [],
+                proxy: proxy,
                 id: recuMedia.videoID,
                 title: recuMedia.title,
-                description: parsedInfo?.description,
-                thumbnail: parsedInfo?.thumbnail ?? recuMedia.thumbnailURL,
-                duration: parsedInfo?.duration,
-                uploader: parsedInfo?.uploader ?? recuMedia.model,
-                uploadDate: parsedInfo?.uploadDate,
-                viewCount: parsedInfo?.viewCount,
-                likeCount: parsedInfo?.likeCount,
-                formats: parsedInfo?.formats?.isEmpty == false ? parsedInfo?.formats : [fallbackFormat],
-                subtitles: parsedInfo?.subtitles,
-                automaticCaptions: parsedInfo?.automaticCaptions,
-                chapters: parsedInfo?.chapters,
-                playlist: nil,
-                playlistIndex: nil,
-                playlistCount: nil,
-                webpageUrl: recuMedia.pageURL,
-                originalUrl: recuMedia.playlistURL,
-                formatProtocol: "m3u8_native",
-                manifestUrl: recuMedia.playlistURL
+                thumbnailURL: recuMedia.thumbnailURL,
+                uploader: recuMedia.model
+            )
+        }
+
+        if isPrivacyURL(url) {
+            let privacyMedia = try await resolvePrivacyMediaInfo(
+                url: url,
+                rawCookies: rawCookies,
+                browserCookieSource: browserCookieSource
+            )
+            let origin = URL(string: privacyMedia.frameURL).flatMap { Self.siteRootURL(of: $0)?.absoluteString } ?? "https://privacy.com.br"
+            return try await probeSignedHLSPlaylistMediaInfo(
+                path: path,
+                playlistURL: privacyMedia.playlistURL,
+                origin: origin,
+                referer: privacyMedia.frameURL,
+                userAgent: privacyMedia.userAgent,
+                extraHeaderArgs: Self.privacyHeaderArguments(for: privacyMedia.headers),
+                proxy: proxy,
+                id: privacyMedia.postID,
+                title: privacyMedia.title,
+                thumbnailURL: privacyMedia.thumbnailURL,
+                uploader: privacyMedia.creator
             )
         }
 
@@ -2041,6 +2033,8 @@ public struct DownloadResult: Sendable {
             ?? mediaInfo?.resolveSelectedFormats(options: options).first(where: { !$0.isAudioOnly })?.formatId
 
         var recuUserAgent: String?
+        var privacyUserAgent: String?
+        var privacyHeaders: [PrivacyCapturedHeader] = []
         if isRecuURL(url) {
             // Time ranges download through ffmpeg, which cannot add the segment `check`
             // parameter below, so every segment would fail with 422.
@@ -2056,6 +2050,18 @@ public struct DownloadResult: Sendable {
             customEmbedURL = recuMedia.pageURL
             customThumbnailURL = recuMedia.thumbnailURL
             recuUserAgent = recuMedia.userAgent
+        } else if isPrivacyURL(url) {
+            let privacyMedia = try await resolvePrivacyMediaInfo(
+                url: normalizedURL,
+                rawCookies: options.rawCookies,
+                browserCookieSource: options.browserCookieSource
+            )
+            targetURL = privacyMedia.playlistURL
+            customResolvedTitle = privacyMedia.title
+            customEmbedURL = privacyMedia.frameURL
+            customThumbnailURL = privacyMedia.thumbnailURL
+            privacyUserAgent = privacyMedia.userAgent
+            privacyHeaders = privacyMedia.headers
         } else if isBoyfriendTVURL(url) {
             if let streamURL = mediaInfo?.manifestUrl ?? mediaInfo?.originalUrl, !streamURL.isEmpty,
                Self.isAllowedResolvedStreamURL(streamURL, allowedHostCheck: { self.isBoyfriendTVURL($0.absoluteString) }),
@@ -2422,7 +2428,7 @@ public struct DownloadResult: Sendable {
         // GayForFans is public. Their CDN playlist/segments are intentionally
         // fetched without account cookies, so no browser Keychain prompt runs.
         // A captured player stream lives on a CDN the page's cookies don't cover.
-        let skipsAccountCookies = isRecuURL(normalizedURL) || isGFFURL(normalizedURL)
+        let skipsAccountCookies = isRecuURL(normalizedURL) || isPrivacyURL(normalizedURL) || isGFFURL(normalizedURL)
             || Self.isGFFMediaURL(normalizedURL) || Self.isGFFMediaURL(targetURL)
             || playerCaptureSite(for: normalizedURL) != nil
         if skipsAccountCookies {
@@ -2458,24 +2464,28 @@ public struct DownloadResult: Sendable {
         // Fetched alongside yt-dlp (up to 15 s) instead of before it; the
         // poster is only needed after the download. Inherits the egress binding.
         var thumbnailTask: Task<Bool, Never>?
+        let sessionUserAgent = recuUserAgent ?? privacyUserAgent
         if (options.embedThumbnail || options.downloadThumbnail), let thumbStr = thumbnailCandidateURL, !thumbStr.isEmpty {
-            let thumbnailReferer = recuUserAgent == nil ? nil : customEmbedURL
-            thumbnailTask = Task { [recuUserAgent] in
-                // Recu signs its poster for the session's user-agent, like its playlist.
+            let thumbnailReferer = sessionUserAgent == nil ? nil : customEmbedURL
+            thumbnailTask = Task { [sessionUserAgent] in
+                // Signed protected-site posters expect the session's user-agent, like the playlist.
                 await self.downloadThumbnailLocally(from: thumbStr, to: scratchThumbnailURL,
-                                                    userAgent: recuUserAgent, referer: thumbnailReferer)
+                                                    userAgent: sessionUserAgent, referer: thumbnailReferer)
             }
         }
         defer { thumbnailTask?.cancel() }
 
         // A stream on the GayForFans CDN gets that CDN's rules (no impersonation, which it
         // answers with 403) even when a different site's page embedded it.
-        appendSiteSpecificArgs(for: Self.isGFFMediaURL(targetURL) ? targetURL : (customEmbedURL ?? targetURL), options: formatOptions, mediaInfo: formatMediaInfo, rawUserAgent: sucuriCookie == nil ? recuUserAgent : Self.sucuriUserAgent, to: &args)
-        // Recu recordings are signed VOD streams; a skipped segment would leave
-        // a corrupt recording. Live streams elsewhere may legitimately rotate
-        // unavailable fragments, so keep yt-dlp's default behavior there.
-        if isRecuURL(url) {
+        appendSiteSpecificArgs(for: Self.isGFFMediaURL(targetURL) ? targetURL : (customEmbedURL ?? targetURL), options: formatOptions, mediaInfo: formatMediaInfo, rawUserAgent: sucuriCookie == nil ? sessionUserAgent : Self.sucuriUserAgent, to: &args)
+        // Recu and Privacy recordings are signed/token-gated VOD streams; a skipped
+        // segment would leave a corrupt recording. Live streams elsewhere may legitimately
+        // rotate unavailable fragments, so keep yt-dlp's default behavior there.
+        if isRecuURL(url) || isPrivacyURL(url) {
             args.append("--abort-on-unavailable-fragments")
+        }
+        if isPrivacyURL(url), !privacyHeaders.isEmpty {
+            args.append(contentsOf: Self.privacyHeaderArguments(for: privacyHeaders))
         }
         if isRecuURL(url), let check = Self.recuSegmentCheck(for: targetURL) {
             args.append(contentsOf: ["--extractor-args", "generic:fragment_query=check=\(check)"])
@@ -2501,6 +2511,7 @@ public struct DownloadResult: Sendable {
         enum DownloadRecoveryStrategy: Hashable {
             case freshExtraction
             case refreshRecuStream
+            case refreshPrivacyStream
             case stripCookies
             case disableRangeChunking
             case useFfmpegHls
@@ -2656,6 +2667,52 @@ public struct DownloadResult: Sendable {
                             contentsOf: ["--extractor-args", "generic:fragment_query=check=\(refreshedCheck)"],
                             at: separator
                         )
+                    }
+
+                    currentArgs = refreshedArgs
+                    continue
+                }
+
+                // Privacy's player token can expire between metadata extraction and
+                // download, returning HTTP 423 Locked (or 401/403/410) for the playlist,
+                // segments, or decryption key. Refresh the browser session once.
+                if isPrivacyURL(normalizedURL),
+                   (lowerErrText.contains("http error 423") ||
+                    lowerErrText.contains("423: locked") ||
+                    lowerErrText.contains("423 locked") ||
+                    lowerErrText.contains("http error 401") ||
+                    lowerErrText.contains("http error 403") ||
+                    lowerErrText.contains("http error 410")),
+                   !triedStrategies.contains(.refreshPrivacyStream) {
+                    triedStrategies.insert(.refreshPrivacyStream)
+                    LoggerService.shared.log("[ProtectedSite] stream returned locked/expired status; refreshing session once", level: .info)
+                    onOutput("[Siphon Info] Protected stream token expired. Refreshing the session and retrying...\n")
+
+                    let refreshed = try await resolvePrivacyMediaInfo(
+                        url: normalizedURL,
+                        rawCookies: options.rawCookies,
+                        browserCookieSource: options.browserCookieSource,
+                        reuseRecent: false
+                    )
+                    var refreshedArgs = Self.replacingPrivacyHeaders(
+                        in: currentArgs,
+                        oldHeaders: privacyHeaders,
+                        newHeaders: refreshed.headers
+                    )
+                    privacyHeaders = refreshed.headers
+
+                    if let separator = refreshedArgs.lastIndex(of: "--"), separator + 1 < refreshedArgs.count {
+                        refreshedArgs[separator + 1] = refreshed.playlistURL
+                    }
+
+                    if let userAgent = refreshed.userAgent?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !userAgent.isEmpty {
+                        if let userAgentIndex = refreshedArgs.firstIndex(of: "--user-agent"),
+                           userAgentIndex + 1 < refreshedArgs.count {
+                            refreshedArgs[userAgentIndex + 1] = userAgent
+                        } else if let separator = refreshedArgs.lastIndex(of: "--") {
+                            refreshedArgs.insert(contentsOf: ["--user-agent", userAgent], at: separator)
+                        }
                     }
 
                     currentArgs = refreshedArgs
@@ -4202,6 +4259,840 @@ public struct DownloadResult: Sendable {
         )
     }
 
+    // MARK: - Privacy.com.br Extractor
+
+    nonisolated static func isPrivacyURL(_ urlOrHost: String) -> Bool {
+        let host = (URL(string: urlOrHost)?.host ?? urlOrHost).lowercased()
+        return host == "privacy.com.br" || host.hasSuffix(".privacy.com.br")
+    }
+
+    private func isPrivacyURL(_ urlOrHost: String) -> Bool {
+        Self.isPrivacyURL(urlOrHost)
+    }
+
+    nonisolated static func privacyPostIdentity(from urlString: String) -> (postID: String, creator: String?)? {
+        guard let url = URL(string: urlString),
+              isPrivacyURL(urlString) else {
+            return nil
+        }
+        let parts = url.path.split(separator: "/").map(String.init)
+        guard parts.count >= 2,
+              parts[0].lowercased() == "post",
+              !parts[1].isEmpty else {
+            return nil
+        }
+        let creator = parts.count >= 3 && !parts[2].isEmpty ? parts[2] : nil
+        return (postID: parts[1], creator: creator)
+    }
+
+    struct PrivacyCapturedHeader: Sendable, Equatable {
+        let name: String
+        let value: String
+    }
+
+    struct PrivacyCapturedStream: Sendable, Equatable {
+        let url: String
+        let frameURL: String
+        let headers: [PrivacyCapturedHeader]
+    }
+
+    struct PrivacyBrowserSession: Sendable {
+        let pageHTML: String
+        let playlistURL: String
+        let frameURL: String
+        let headers: [PrivacyCapturedHeader]
+        let userAgent: String?
+    }
+
+    private struct PrivacyExtractedMedia {
+        let postID: String
+        let creator: String?
+        let playlistURL: String
+        let pageURL: String
+        let frameURL: String
+        let title: String
+        let thumbnailURL: String?
+        let headers: [PrivacyCapturedHeader]
+        let userAgent: String?
+    }
+
+    private struct PrivacyPageState: Decodable {
+        let challenge: Bool
+        let needsSignIn: Bool
+        let html: String?
+        let userAgent: String?
+    }
+
+    nonisolated private static let blockedPrivacyHeaderNames: Set<String> = [
+        "host", "content-length", "transfer-encoding", "connection", "keep-alive",
+        "upgrade", "proxy-authorization", "proxy-connection", "te", "trailer",
+        "accept-encoding", "range", "if-range", "if-modified-since", "if-none-match",
+        "cookie", "user-agent", "origin", "referer", "accept",
+        "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest",
+        "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"
+    ]
+
+    nonisolated private static func isValidHTTPToken(_ name: String) -> Bool {
+        guard !name.isEmpty, name.utf8.count <= 128 else { return false }
+        for byte in name.utf8 {
+            let isAlphaNum = (byte >= 0x30 && byte <= 0x39)
+                || (byte >= 0x41 && byte <= 0x5A)
+                || (byte >= 0x61 && byte <= 0x7A)
+            let isSymbol: Bool
+            switch byte {
+            case 0x21, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2A, 0x2B, 0x2D, 0x2E, 0x5E, 0x5F, 0x60, 0x7C, 0x7E:
+                isSymbol = true
+            default:
+                isSymbol = false
+            }
+            if !isAlphaNum && !isSymbol { return false }
+        }
+        return true
+    }
+
+    nonisolated private static func isValidHTTPHeaderValue(_ value: String) -> Bool {
+        guard !value.isEmpty, value.utf8.count <= 8192 else { return false }
+        for scalar in value.unicodeScalars {
+            let v = scalar.value
+            if v == 0x09 { continue } // horizontal tab
+            if v < 0x20 || v > 0x7E { return false }
+        }
+        return true
+    }
+
+    /// Validates and filters request headers captured from the page's HLS player.
+    /// Keeps custom authorization/token headers (such as `Content` or `Authorization`)
+    /// while dropping hop-by-hop, transport, and explicitly managed headers.
+    nonisolated static func sanitizedPrivacyHeaders(from raw: [String: String]) -> [PrivacyCapturedHeader] {
+        var deduped: [String: PrivacyCapturedHeader] = [:]
+        for (rawName, rawValue) in raw {
+            let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = name.lowercased()
+            let value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !blockedPrivacyHeaderNames.contains(lower),
+                  isValidHTTPToken(name),
+                  isValidHTTPHeaderValue(value) else {
+                continue
+            }
+            deduped[lower] = PrivacyCapturedHeader(name: name, value: value)
+        }
+        return deduped.values
+            .sorted { $0.name.lowercased() < $1.name.lowercased() }
+            .prefix(16)
+            .map { $0 }
+    }
+
+    nonisolated static func privacyCapturedStream(
+        url: String,
+        frameURL: String,
+        rawHeaders: [String: String]
+    ) -> PrivacyCapturedStream? {
+        guard let base = capturedStream(url: url, frameURL: frameURL, filterAds: false),
+              let parsed = URL(string: base.url),
+              parsed.path.lowercased().contains(".m3u8") else {
+            return nil
+        }
+        return PrivacyCapturedStream(
+            url: base.url,
+            frameURL: base.frameURL,
+            headers: sanitizedPrivacyHeaders(from: rawHeaders)
+        )
+    }
+
+    nonisolated static func privacyHeaderArguments(for headers: [PrivacyCapturedHeader]) -> [String] {
+        headers.flatMap { ["--add-header", "\($0.name):\($0.value)"] }
+    }
+
+    nonisolated static func replacingPrivacyHeaders(
+        in args: [String],
+        oldHeaders: [PrivacyCapturedHeader],
+        newHeaders: [PrivacyCapturedHeader]
+    ) -> [String] {
+        let oldEntries = Set(oldHeaders.map { "\($0.name):\($0.value)" })
+        var result: [String] = []
+        var index = 0
+        while index < args.count {
+            if args[index] == "--add-header",
+               index + 1 < args.count,
+               oldEntries.contains(args[index + 1]) {
+                index += 2
+                continue
+            }
+            result.append(args[index])
+            index += 1
+        }
+        let newArgs = privacyHeaderArguments(for: newHeaders)
+        if !newArgs.isEmpty {
+            if let separator = result.lastIndex(of: "--") {
+                result.insert(contentsOf: newArgs, at: separator)
+            } else {
+                result.append(contentsOf: newArgs)
+            }
+        }
+        return result
+    }
+
+    nonisolated private static func appendCORSFetchHeaders(origin: String, referer: String, to args: inout [String]) {
+        args.append(contentsOf: ["--add-header", "Origin:\(origin)"])
+        args.append(contentsOf: ["--add-header", "Referer:\(referer)"])
+        args.append(contentsOf: ["--add-header", "Accept:*/*"])
+        args.append(contentsOf: ["--add-header", "Sec-Fetch-Site:cross-site"])
+        args.append(contentsOf: ["--add-header", "Sec-Fetch-Mode:cors"])
+        args.append(contentsOf: ["--add-header", "Sec-Fetch-Dest:empty"])
+    }
+
+    private func probeSignedHLSPlaylistMediaInfo(
+        path: String,
+        playlistURL: String,
+        origin: String,
+        referer: String,
+        userAgent: String?,
+        extraHeaderArgs: [String],
+        proxy: String?,
+        id: String,
+        title: String,
+        thumbnailURL: String?,
+        uploader: String?
+    ) async throws -> MediaInfo {
+        var parsedInfo: MediaInfo?
+        var probeArgs = [
+            path,
+            "--ignore-config",
+            "--dump-json",
+            "--no-playlist",
+            "--no-warnings"
+        ]
+        if let userAgent, !userAgent.isEmpty {
+            probeArgs.append(contentsOf: ["--user-agent", userAgent])
+        }
+        Self.appendCORSFetchHeaders(origin: origin, referer: referer, to: &probeArgs)
+        probeArgs.append(contentsOf: extraHeaderArgs)
+        if let proxy, !proxy.isEmpty {
+            probeArgs.append(contentsOf: ["--proxy", proxy])
+        }
+        probeArgs.append("--")
+        probeArgs.append(playlistURL)
+
+        do {
+            let output = try await runCommand(probeArgs)
+            if let data = output.data(using: .utf8) {
+                parsedInfo = try? JSONDecoder().decode(MediaInfo.self, from: data)
+            }
+        } catch {
+            if error is CancellationError { throw error }
+            try Task.checkCancellation()
+            LoggerService.shared.log("[ProtectedSite] playlist metadata probe failed; using synthesized HLS metadata", level: .debug)
+        }
+
+        let fallbackFormat = MediaFormat(
+            formatId: "hls",
+            ext: "mp4",
+            resolution: nil,
+            fps: nil,
+            vcodec: nil,
+            acodec: nil,
+            tbr: nil
+        )
+        return MediaInfo(
+            id: id,
+            title: title,
+            description: parsedInfo?.description,
+            thumbnail: parsedInfo?.thumbnail ?? thumbnailURL,
+            duration: parsedInfo?.duration,
+            uploader: parsedInfo?.uploader ?? uploader,
+            uploadDate: parsedInfo?.uploadDate,
+            viewCount: parsedInfo?.viewCount,
+            likeCount: parsedInfo?.likeCount,
+            formats: parsedInfo?.formats?.isEmpty == false ? parsedInfo?.formats : [fallbackFormat],
+            subtitles: parsedInfo?.subtitles,
+            automaticCaptions: parsedInfo?.automaticCaptions,
+            chapters: parsedInfo?.chapters,
+            playlist: nil,
+            playlistIndex: nil,
+            playlistCount: nil,
+            webpageUrl: referer,
+            originalUrl: playlistURL,
+            formatProtocol: "m3u8_native",
+            manifestUrl: playlistURL
+        )
+    }
+
+    nonisolated static func httpCookies(from cookieHeader: String, for url: URL) -> [HTTPCookie] {
+        guard let host = url.host?.lowercased() else { return [] }
+        return cookieHeader.split(separator: ";", omittingEmptySubsequences: true).compactMap { pair in
+            let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2 else { return nil }
+            let name = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty,
+                  !name.contains("\r"), !name.contains("\n"),
+                  !value.contains("\r"), !value.contains("\n") else {
+                return nil
+            }
+            var properties: [HTTPCookiePropertyKey: Any] = [
+                .name: name,
+                .value: value,
+                .domain: host,
+                .path: "/"
+            ]
+            if url.scheme?.lowercased() == "https" {
+                properties[.secure] = "TRUE"
+            }
+            return HTTPCookie(properties: properties)
+        }
+    }
+
+    private func setWebKitCookies(_ cookies: [HTTPCookie], in store: WKHTTPCookieStore) async {
+        for cookie in cookies {
+            guard !Task.isCancelled else { return }
+            await withCheckedContinuation { continuation in
+                store.setCookie(cookie) { continuation.resume() }
+            }
+        }
+    }
+
+    nonisolated static func privacyCookies(from cookieHeader: String, for url: URL) -> [HTTPCookie] {
+        guard isPrivacyURL(url.absoluteString) else { return [] }
+        return httpCookies(from: cookieHeader, for: url)
+    }
+
+    nonisolated static func privacySessionCookies(from cookies: [HTTPCookie]) -> [HTTPCookie] {
+        cookies.filter { cookie in
+            let name = cookie.name.lowercased()
+            let host = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            return isPrivacyURL(host) &&
+                !name.hasPrefix("cf_") && !name.hasPrefix("__cf") && name != "_cfuvid"
+        }
+    }
+
+    nonisolated static func privacyCookiesToSeed(_ cookies: [HTTPCookie], existing: [HTTPCookie]) -> [HTTPCookie] {
+        func key(_ cookie: HTTPCookie) -> String {
+            let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            return "\(domain)\n\(cookie.name)"
+        }
+        let existingKeys = Set(existing.map(key))
+        return cookies.filter { !existingKeys.contains(key($0)) }
+    }
+
+    private func seedPrivacyWebKitCookies(_ rawCookies: String?, for url: URL) async {
+        guard let rawCookies, !rawCookies.isEmpty else { return }
+        let cookies = Self.privacyCookies(from: rawCookies, for: url)
+        guard !cookies.isEmpty else { return }
+        await setWebKitCookies(cookies, in: privacyWebDataStore.httpCookieStore)
+        LoggerService.shared.log("[ProtectedSite] stage=privacy-webkit cookies-seeded=\(cookies.count)", level: .debug)
+    }
+
+    private func seedPrivacySafariSession() async {
+        let provider = safariCookiesProvider
+        let safariCookies = await Task.detached {
+            Self.privacySessionCookies(from: provider())
+        }.value
+        let store = privacyWebDataStore.httpCookieStore
+        let cookies = Self.privacyCookiesToSeed(safariCookies, existing: await store.allCookies())
+        guard !Task.isCancelled, !cookies.isEmpty else { return }
+        await setWebKitCookies(cookies, in: store)
+        LoggerService.shared.log("[ProtectedSite] stage=privacy-webkit safari-cookies=\(cookies.count)", level: .debug)
+    }
+
+    /// Injected at document start in every frame so XHR/fetch wrappers are in place
+    /// before the player loads its `.m3u8` playlist with its custom token header.
+    nonisolated static let privacyCaptureScript = #"""
+    (() => {
+        if (window.__siphonPrivacyCapture) return;
+        window.__siphonPrivacyCapture = true;
+        const reported = new Set();
+        const isHLS = (u) => typeof u === 'string' && /\.m3u8(?:[?#]|$)/i.test(u);
+        const resolveURL = (u) => {
+            try { return new URL(String(u), location.href).href; } catch (_) { return ''; }
+        };
+        const report = (rawURL, headers) => {
+            const url = resolveURL(rawURL);
+            if (!isHLS(url)) return;
+            const cleanHeaders = {};
+            if (headers && typeof headers === 'object') {
+                for (const [k, v] of Object.entries(headers)) {
+                    if (typeof k === 'string' && typeof v === 'string' && k && v) {
+                        cleanHeaders[k] = v;
+                    }
+                }
+            }
+            const sig = url + '|' + Object.keys(cleanHeaders).sort().map((k) => k + ':' + cleanHeaders[k]).join('\n');
+            if (reported.has(sig)) return;
+            reported.add(sig);
+            try {
+                window.webkit.messageHandlers.siphonPrivacyCapture.postMessage({
+                    url,
+                    frame: location.href,
+                    headers: cleanHeaders
+                });
+            } catch (_) {}
+        };
+        const collectHeaders = (source, target) => {
+            if (!source) return;
+            if (typeof Headers !== 'undefined' && source instanceof Headers) {
+                source.forEach((v, k) => { target[k] = v; });
+            } else if (Array.isArray(source)) {
+                for (const pair of source) {
+                    if (Array.isArray(pair) && pair.length >= 2) target[String(pair[0])] = String(pair[1]);
+                }
+            } else if (typeof source === 'object') {
+                for (const [k, v] of Object.entries(source)) {
+                    if (v != null) target[k] = String(v);
+                }
+            }
+        };
+
+        const origOpen = XMLHttpRequest.prototype.open;
+        const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+        const origSend = XMLHttpRequest.prototype.send;
+        XMLHttpRequest.prototype.open = function(method, url) {
+            this.__siphonURL = url;
+            this.__siphonHeaders = {};
+            return origOpen.apply(this, arguments);
+        };
+        XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
+            if (this.__siphonHeaders && typeof name === 'string') {
+                const existing = this.__siphonHeaders[name];
+                this.__siphonHeaders[name] = existing ? (existing + ', ' + String(value)) : String(value);
+            }
+            return origSetHeader.apply(this, arguments);
+        };
+        XMLHttpRequest.prototype.send = function() {
+            try {
+                if (this.__siphonURL) report(this.__siphonURL, this.__siphonHeaders || {});
+            } catch (_) {}
+            return origSend.apply(this, arguments);
+        };
+
+        if (typeof window.fetch === 'function') {
+            const origFetch = window.fetch.bind(window);
+            window.fetch = function(input, init) {
+                try {
+                    const url = typeof input === 'string'
+                        ? input
+                        : (input instanceof URL ? input.href : (input && input.url ? input.url : ''));
+                    const headers = {};
+                    if (input && typeof Request !== 'undefined' && input instanceof Request) {
+                        collectHeaders(input.headers, headers);
+                    }
+                    if (init && init.headers) {
+                        collectHeaders(init.headers, headers);
+                    }
+                    if (url) report(url, headers);
+                } catch (_) {}
+                return origFetch(input, init);
+            };
+        }
+
+        try {
+            new PerformanceObserver((list) => list.getEntries().forEach((entry) => {
+                if (isHLS(entry.name)) report(entry.name, {});
+            })).observe({ type: 'resource', buffered: true });
+        } catch (_) {}
+    })();
+    """#
+
+    @MainActor
+    final class PrivacyCaptureMessageHandler: NSObject, WKScriptMessageHandler {
+        private(set) var streams: [PrivacyCapturedStream] = []
+
+        var bestStream: PrivacyCapturedStream? {
+            streams.first(where: { !$0.headers.isEmpty }) ?? streams.first
+        }
+
+        func reset() {
+            streams.removeAll()
+        }
+
+        func record(_ stream: PrivacyCapturedStream) {
+            if let existingIndex = streams.firstIndex(where: { $0.url == stream.url }) {
+                if !stream.headers.isEmpty && stream.headers != streams[existingIndex].headers {
+                    streams[existingIndex] = stream
+                }
+                return
+            }
+            guard streams.count < 32 else { return }
+            streams.append(stream)
+        }
+
+        func userContentController(_ _: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard let body = message.body as? [String: Any],
+                  let url = body["url"] as? String,
+                  let frameURL = body["frame"] as? String else {
+                return
+            }
+            let rawHeaders = body["headers"] as? [String: String] ?? [:]
+            guard let stream = YtdlpService.privacyCapturedStream(
+                url: url,
+                frameURL: frameURL,
+                rawHeaders: rawHeaders
+            ) else {
+                return
+            }
+            record(stream)
+        }
+    }
+
+    final class PrivacyNavigationDelegate: NSObject, WKNavigationDelegate {
+        private let onMainFrameCommit: (@MainActor () -> Void)?
+
+        init(onMainFrameCommit: (@MainActor () -> Void)? = nil) {
+            self.onMainFrameCommit = onMainFrameCommit
+        }
+
+        nonisolated static func allowsNavigation(to url: URL?, isMainFrame: Bool?) -> Bool {
+            guard let isMainFrame, let url, let scheme = url.scheme?.lowercased() else { return false }
+            if ["about", "data", "blob"].contains(scheme) {
+                return true
+            }
+            guard scheme == "https" || scheme == "http", let host = url.host?.lowercased() else {
+                return false
+            }
+            if YtdlpService.isPrivacyURL(host) {
+                return true
+            }
+            guard !isMainFrame, scheme == "https" else { return false }
+            let isCloudflare = host == "challenges.cloudflare.com" || host.hasSuffix(".challenges.cloudflare.com")
+                || host == "cloudflare.com" || host.hasSuffix(".cloudflare.com")
+                || host == "cloudflareinsights.com" || host.hasSuffix(".cloudflareinsights.com")
+            let isReCAPTCHA = ["www.google.com", "www.recaptcha.net"].contains(host)
+                && url.pathComponents.dropFirst().first == "recaptcha"
+            let isHCaptcha = host == "hcaptcha.com" || host.hasSuffix(".hcaptcha.com")
+            return isCloudflare || isReCAPTCHA || isHCaptcha
+        }
+
+        func webView(_ _: WKWebView, didCommit _: WKNavigation!) {
+            onMainFrameCommit?()
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+        ) {
+            let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+            guard Self.allowsNavigation(to: navigationAction.request.url, isMainFrame: isMainFrame) else {
+                decisionHandler(.cancel)
+                return
+            }
+            if navigationAction.targetFrame == nil {
+                webView.load(navigationAction.request)
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
+        }
+    }
+
+    nonisolated static func isPrivacySignInURL(_ url: URL?) -> Bool {
+        guard let path = url?.path.lowercased() else { return false }
+        let prefixes = ["/auth", "/login", "/signin", "/sign-in", "/entrar", "/account/login"]
+        return prefixes.contains { path == $0 || path.hasPrefix($0 + "/") }
+    }
+
+    private func privacyPageState(_ webView: WKWebView) async -> PrivacyPageState? {
+        let script = """
+        const path = (window.location.pathname || '').toLowerCase();
+        const isAuthPath = /^\\/(auth|login|signin|sign-in|entrar|account\\/login)(\\/|$)/.test(path);
+        const hasPasswordInput = !!document.querySelector('input[type="password"]');
+        const isChallenge = !!document.getElementById('challenge-error-text')
+            || !!document.querySelector('.cf-turnstile, #cf-chl-widget')
+            || /^just a moment/i.test(document.title || '');
+        return JSON.stringify({
+            challenge: isChallenge,
+            needsSignIn: isAuthPath || (hasPasswordInput && !path.startsWith('/post/')),
+            html: document.documentElement ? document.documentElement.outerHTML : null,
+            userAgent: navigator.userAgent
+        });
+        """
+        let json: String? = await pageScriptResult { finish in
+            webView.callAsyncJavaScript(script, arguments: [:], in: nil, in: .defaultClient) { result in
+                finish((try? result.get()) as? String)
+            }
+        }
+        guard let data = json?.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(PrivacyPageState.self, from: data)
+    }
+
+    nonisolated static func effectivePrivacyBrowserCookieSource(
+        explicit: String?,
+        configured: String?
+    ) -> String? {
+        let trimmed = explicit?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmed, !trimmed.isEmpty {
+            return validatedBrowserCookieSource(trimmed)
+        }
+        return configured
+    }
+
+    nonisolated static func privacyURLMatchesTarget(_ currentURL: URL?, targetURL: URL) -> Bool {
+        guard let currentURL, isPrivacyURL(currentURL.absoluteString) else { return false }
+        if let targetPostID = privacyPostIdentity(from: targetURL.absoluteString)?.postID.lowercased() {
+            return privacyPostIdentity(from: currentURL.absoluteString)?.postID.lowercased() == targetPostID
+        }
+        let currentPath = currentURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        let targetPath = targetURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        return currentPath == targetPath
+    }
+
+    nonisolated static func privacyStreamMatchesTarget(
+        _ stream: PrivacyCapturedStream,
+        currentPageURL: URL?,
+        targetURL: URL
+    ) -> Bool {
+        guard privacyURLMatchesTarget(currentPageURL, targetURL: targetURL) else { return false }
+        if let frameURL = URL(string: stream.frameURL),
+           privacyPostIdentity(from: frameURL.absoluteString) != nil {
+            return privacyURLMatchesTarget(frameURL, targetURL: targetURL)
+        }
+        return true
+    }
+
+    private func loadPrivacyBrowserSession(
+        pageURL: URL,
+        rawCookies: String?,
+        effectiveBrowserSource: String?,
+        requestedAt: Date
+    ) async throws -> PrivacyBrowserSession {
+        if let loader = privacyBrowserSessionLoader {
+            return try await loader(pageURL)
+        }
+        guard processRunner is DefaultYtdlpProcessRunner else {
+            throw YtdlpError.cloudflareBlocked
+        }
+
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = privacyWebDataStore
+        configuration.mediaTypesRequiringUserActionForPlayback = .all
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+
+        await seedPrivacyWebKitCookies(rawCookies, for: pageURL)
+        if effectiveBrowserSource == "safari" {
+            await seedPrivacySafariSession()
+        }
+
+        let messageHandler = PrivacyCaptureMessageHandler()
+        configuration.userContentController.add(messageHandler, name: "siphonPrivacyCapture")
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: Self.privacyCaptureScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        ))
+
+        var firstHeaderlessStreamAt: Date?
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 1100, height: 800), configuration: configuration)
+        let navigationDelegate = PrivacyNavigationDelegate {
+            messageHandler.reset()
+            firstHeaderlessStreamAt = nil
+        }
+        webView.navigationDelegate = navigationDelegate
+        webView.load(URLRequest(url: pageURL))
+
+        var window: NSWindow?
+        let windowDelegate = BrowserSessionWindowDelegate()
+        defer {
+            _ = navigationDelegate
+            _ = windowDelegate
+            configuration.userContentController.removeScriptMessageHandler(forName: "siphonPrivacyCapture")
+            webView.stopLoading()
+            webView.navigationDelegate = nil
+            window?.contentView = nil
+            window?.delegate = nil
+            window?.close()
+        }
+
+        var deadline = Date().addingTimeInterval(15)
+        var awaitingSignIn = false
+        var returnedToPostAfterSignIn = false
+        var lastHTML = ""
+        var lastUserAgent: String?
+
+        func presentWindow(reason: String) throws {
+            guard window == nil else { return }
+            guard mayOpenSessionWindow(for: "privacy.com.br", requestedAt: requestedAt) else {
+                throw YtdlpError.downloadFailed(LanguageService.s("verification_window_closed"))
+            }
+            LoggerService.shared.log("[ProtectedSite] stage=privacy-session result=\(reason); waiting for the user", level: .info)
+            window = presentBrowserSessionWindow(
+                webView,
+                title: LanguageService.s("privacy_verification_title"),
+                delegate: windowDelegate
+            )
+            deadline = Date().addingTimeInterval(300)
+        }
+
+        while true {
+            try Task.checkCancellation()
+            try await Task.sleep(nanoseconds: 500_000_000)
+            try Task.checkCancellation()
+
+            if windowDelegate.didClose {
+                recordSessionWindowClosed(for: "privacy.com.br")
+                throw YtdlpError.downloadFailed(LanguageService.s("verification_window_closed"))
+            }
+
+            if let state = await privacyPageState(webView) {
+                if let html = state.html, !html.isEmpty { lastHTML = html }
+                if let ua = state.userAgent, !ua.isEmpty { lastUserAgent = ua }
+
+                if state.challenge {
+                    try presentWindow(reason: "challenge")
+                } else if state.needsSignIn || Self.isPrivacySignInURL(webView.url) {
+                    awaitingSignIn = true
+                    returnedToPostAfterSignIn = false
+                    try presentWindow(reason: "sign-in-required")
+                } else if awaitingSignIn, !returnedToPostAfterSignIn, !webView.isLoading {
+                    if !Self.privacyURLMatchesTarget(webView.url, targetURL: pageURL) {
+                        returnedToPostAfterSignIn = true
+                        LoggerService.shared.log("[ProtectedSite] stage=privacy-session result=returning-to-post", level: .debug)
+                        webView.load(URLRequest(url: pageURL))
+                        continue
+                    }
+                }
+            }
+
+            if let stream = messageHandler.bestStream {
+                guard Self.privacyStreamMatchesTarget(stream, currentPageURL: webView.url, targetURL: pageURL) else {
+                    messageHandler.reset()
+                    firstHeaderlessStreamAt = nil
+                    continue
+                }
+                if !stream.headers.isEmpty {
+                    LoggerService.shared.log("[ProtectedSite] stage=privacy-session result=stream-found headers=\(stream.headers.count)", level: .debug)
+                    return PrivacyBrowserSession(
+                        pageHTML: lastHTML,
+                        playlistURL: stream.url,
+                        frameURL: stream.frameURL,
+                        headers: stream.headers,
+                        userAgent: lastUserAgent
+                    )
+                }
+                let first = firstHeaderlessStreamAt ?? Date()
+                firstHeaderlessStreamAt = first
+                if Date().timeIntervalSince(first) >= 1.5 {
+                    LoggerService.shared.log("[ProtectedSite] stage=privacy-session result=stream-found headers=0", level: .debug)
+                    return PrivacyBrowserSession(
+                        pageHTML: lastHTML,
+                        playlistURL: stream.url,
+                        frameURL: stream.frameURL,
+                        headers: [],
+                        userAgent: lastUserAgent
+                    )
+                }
+                continue
+            }
+
+            if Date() > deadline {
+                guard window != nil else {
+                    try presentWindow(reason: "no-stream")
+                    continue
+                }
+                throw YtdlpError.downloadFailed(LanguageService.s("ytdlp_err_privacy_verification_or_sign"))
+            }
+        }
+    }
+
+    private struct PrivacySessionCacheKey: Hashable {
+        let postKey: String
+        let route: String
+        let rawCookiesHash: String
+        let browserSource: String
+    }
+
+    private static let privacyMediaReuseInterval: TimeInterval = 5 * 60
+    private var recentPrivacyMedia: [PrivacySessionCacheKey: (media: PrivacyExtractedMedia, resolvedAt: Date)] = [:]
+
+    private func resolvePrivacyMediaInfo(
+        url: String,
+        rawCookies: String?,
+        browserCookieSource: String?,
+        reuseRecent: Bool = true
+    ) async throws -> PrivacyExtractedMedia {
+        guard let pageURL = URL(string: url),
+              Self.isPrivacyURL(url),
+              ["http", "https"].contains(pageURL.scheme?.lowercased() ?? "") else {
+            throw YtdlpError.downloadFailed(String(format: LanguageService.s("ytdlp_err_unsupported_url"), "Privacy"))
+        }
+        let identity = Self.privacyPostIdentity(from: url)
+        let effectiveBrowser = Self.effectivePrivacyBrowserCookieSource(
+            explicit: browserCookieSource,
+            configured: configuredBrowserCookieSource()
+        )
+        let cookiesDigest: String = {
+            guard let rawCookies, !rawCookies.isEmpty else { return "" }
+            return SHA256.hash(data: Data(rawCookies.utf8)).map { String(format: "%02x", $0) }.joined()
+        }()
+        let cacheKey = PrivacySessionCacheKey(
+            postKey: identity?.postID.lowercased() ?? pageURL.path.lowercased(),
+            route: EgressBoundary.proxyURL ?? "",
+            rawCookiesHash: cookiesDigest,
+            browserSource: effectiveBrowser ?? ""
+        )
+        if let recent = recentPrivacyMedia.removeValue(forKey: cacheKey), reuseRecent,
+           Date().timeIntervalSince(recent.resolvedAt) < Self.privacyMediaReuseInterval {
+            return recent.media
+        }
+        let requestedAt = Date()
+        let session = try await withExclusiveWebKitSession(site: "privacy.com.br") {
+            try Task.checkCancellation()
+            guard mayOpenSessionWindow(for: "privacy.com.br", requestedAt: requestedAt) else {
+                throw YtdlpError.downloadFailed(LanguageService.s("verification_window_closed"))
+            }
+            return try await loadPrivacyBrowserSession(
+                pageURL: pageURL,
+                rawCookies: rawCookies,
+                effectiveBrowserSource: effectiveBrowser,
+                requestedAt: requestedAt
+            )
+        }
+
+        let fallbackTitle: String = {
+            if let creator = identity?.creator, let postID = identity?.postID {
+                return "\(creator) - \(String(postID.prefix(8)))"
+            }
+            if let postID = identity?.postID {
+                return "Privacy - \(String(postID.prefix(8)))"
+            }
+            return "Privacy Video"
+        }()
+
+        let title = Self.firstRegexCapture(in: session.pageHTML, regexes: Self.ogTitleRegexes) { raw in
+            var value = raw
+            if let stripRegex = Self.htmlTagStripRegex {
+                value = stripRegex.stringByReplacingMatches(
+                    in: value,
+                    options: [],
+                    range: NSRange(location: 0, length: (value as NSString).length),
+                    withTemplate: ""
+                )
+            }
+            value = value.decodingHTMLEntities().trimmingCharacters(in: .whitespacesAndNewlines)
+            if value.isEmpty || value.lowercased() == "privacy" || value.lowercased() == "privacy.com.br" {
+                return nil
+            }
+            return value
+        } ?? fallbackTitle
+
+        let thumbnail = Self.protectedThumbnail(in: session.pageHTML, regexes: Self.ogImageRegexes)
+
+        let media = PrivacyExtractedMedia(
+            postID: identity?.postID ?? url,
+            creator: identity?.creator ?? "Privacy",
+            playlistURL: session.playlistURL,
+            pageURL: pageURL.absoluteString,
+            frameURL: session.frameURL,
+            title: title,
+            thumbnailURL: thumbnail,
+            headers: session.headers,
+            userAgent: session.userAgent
+        )
+        let now = Date()
+        recentPrivacyMedia = recentPrivacyMedia.filter { now.timeIntervalSince($0.value.resolvedAt) < Self.privacyMediaReuseInterval }
+        recentPrivacyMedia[cacheKey] = (media, now)
+        return media
+    }
+
     // MARK: - Player capture
 
     /// A site whose video exists only in a third-party player, with the name
@@ -4853,36 +5744,8 @@ public struct DownloadResult: Sendable {
     }
 
     nonisolated static func boyfriendTVCookies(from cookieHeader: String, for url: URL) -> [HTTPCookie] {
-        guard let host = url.host?.lowercased(),
-              boyfriendTVCookieScope(for: url.absoluteString) != nil else {
-            return []
-        }
-
-        return cookieHeader.split(separator: ";", omittingEmptySubsequences: true).compactMap { pair in
-            let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            guard parts.count == 2 else { return nil }
-
-            let name = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let value = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty,
-                  !name.contains("\r"),
-                  !name.contains("\n"),
-                  !value.contains("\r"),
-                  !value.contains("\n") else {
-                return nil
-            }
-
-            var properties: [HTTPCookiePropertyKey: Any] = [
-                .name: name,
-                .value: value,
-                .domain: host,
-                .path: "/"
-            ]
-            if url.scheme?.lowercased() == "https" {
-                properties[.secure] = "TRUE"
-            }
-            return HTTPCookie(properties: properties)
-        }
+        guard boyfriendTVCookieScope(for: url.absoluteString) != nil else { return [] }
+        return httpCookies(from: cookieHeader, for: url)
     }
 
     private func seedBoyfriendTVWebKitCookies(_ rawCookies: String?, for url: URL) async {
@@ -4890,15 +5753,7 @@ public struct DownloadResult: Sendable {
         let cookies = Self.boyfriendTVCookies(from: rawCookies, for: url)
         guard !cookies.isEmpty else { return }
 
-        let store = boyfriendTVWebDataStore.httpCookieStore
-        for cookie in cookies {
-            guard !Task.isCancelled else { return }
-            await withCheckedContinuation { continuation in
-                store.setCookie(cookie) {
-                    continuation.resume()
-                }
-            }
-        }
+        await setWebKitCookies(cookies, in: boyfriendTVWebDataStore.httpCookieStore)
         LoggerService.shared.log(
             "[BoyfriendTV] stage=webkit-session cookies-seeded=\(cookies.count)",
             level: .debug
@@ -8333,6 +9188,7 @@ public struct DownloadResult: Sendable {
                             parsedHost == "cdn.boyfriend.tv" || parsedHost.hasSuffix(".boyfriend.tv") ||
                             parsedHost == "cdn.boyfriendtv.com" || parsedHost.hasSuffix(".boyfriendtv.com")
         let isRecu = isRecuURL(parsedHost)
+        let isPrivacy = isPrivacyURL(parsedHost)
         let isBeeg = isBeegURL(parsedHost) || parsedHost == "video.beeg.com" || parsedHost.hasSuffix(".beeg.com")
         let isEporner = isEpornerURL(parsedHost)
         let isPornhub = Self.isPornhubURL(parsedHost) || Self.isPornhubURL(url)
@@ -8419,6 +9275,7 @@ public struct DownloadResult: Sendable {
                 lowerUrl.contains(".mpd") ||
                 isBoyfriendTV ||
                 isRecu ||
+                isPrivacy ||
                 isXHamster
         }
 
@@ -8429,7 +9286,7 @@ public struct DownloadResult: Sendable {
         // 2. 64K buffer size: minimizes read/write syscall overhead compared to default 1KB/16KB buffers.
         // Signed, rate-limited segments should each use one request; splitting a
         // large segment into Range chunks consumes additional server allowance.
-        if !isEporner && !isRecu {
+        if !isEporner && !isRecu && !isPrivacy {
             Self.appendDefaultOption("--http-chunk-size", "10M", to: &args)
         }
         Self.appendDefaultOption("--buffer-size", "64K", to: &args)
@@ -8463,15 +9320,13 @@ public struct DownloadResult: Sendable {
             // switches to FFmpeg when the native downloader cannot handle a stream.
             args.append(contentsOf: ["--hls-use-mpegts"])
         } else if isRecu {
-            args.append(contentsOf: ["--add-header", "Origin:https://recu.me"])
-            args.append(contentsOf: ["--add-header", "Referer:\(url)"])
-            args.append(contentsOf: ["--add-header", "Accept:*/*"])
-            args.append(contentsOf: ["--add-header", "Sec-Fetch-Site:cross-site"])
-            args.append(contentsOf: ["--add-header", "Sec-Fetch-Mode:cors"])
-            args.append(contentsOf: ["--add-header", "Sec-Fetch-Dest:empty"])
+            Self.appendCORSFetchHeaders(origin: "https://recu.me", referer: url, to: &args)
             // Recu's CDN serves about one segment per second per client and answers
             // parallel requests with 429, so extra fragment workers only add retries.
             Self.capOption("--concurrent-fragments", "1", short: "-N", in: &args)
+        } else if isPrivacy {
+            let origin = URL(string: url).flatMap { Self.siteRootURL(of: $0)?.absoluteString } ?? "https://privacy.com.br"
+            Self.appendCORSFetchHeaders(origin: origin, referer: url, to: &args)
         } else if isGayPornTubeURL(url) {
             args.append(contentsOf: ["--add-header", "Referer:\(url)"])
             args.append(contentsOf: ["--add-header", "Origin:https://www.gayporntube.com"])

@@ -103,6 +103,7 @@ class LanguageService: ObservableObject {
         "parse_error": "Failed to parse video information. The website structure may have changed.",
         "cloudflare_blocked": "Blocked by anti-bot protection. Siphon could not complete the browser challenge automatically.",
         "recu_verification_title": "recu.me — complete the check or sign in; Siphon continues automatically",
+        "privacy_verification_title": "privacy.com.br — sign in or start the video; Siphon continues automatically",
         "site_verification_title": "%@ — complete the check; Siphon continues automatically",
         "site_play_title": "%@ — complete the check or start the video; Siphon continues automatically",
         "site_verification_needed": "User action required in the verification window to continue downloading.",

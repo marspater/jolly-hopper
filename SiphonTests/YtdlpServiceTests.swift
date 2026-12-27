@@ -7903,7 +7903,9 @@ final class YtdlpServiceTests: XCTestCase {
             YtdlpService.boyfriendTVDataStoreIdentifier,
             YtdlpService.boyfriendTVBoundaryDataStoreIdentifier,
             YtdlpService.gayteamDataStoreIdentifier,
-            YtdlpService.gayteamBoundaryDataStoreIdentifier
+            YtdlpService.gayteamBoundaryDataStoreIdentifier,
+            YtdlpService.privacyDataStoreIdentifier,
+            YtdlpService.privacyBoundaryDataStoreIdentifier
         ].compactMap { UUID(uuidString: $0) }
 
         XCTAssertEqual(removedUUIDs.value.count, expectedIdentifiers.count)
@@ -7944,6 +7946,285 @@ final class YtdlpServiceTests: XCTestCase {
         let gtBoundaryUUID = try XCTUnwrap(UUID(uuidString: YtdlpService.gayteamBoundaryDataStoreIdentifier))
         XCTAssertTrue(removedUUIDs.value.contains(gtUUID))
         XCTAssertTrue(removedUUIDs.value.contains(gtBoundaryUUID))
+    }
+
+    func testClearPrivacyWebDataRemovesStoresAndIdentifiers() async throws {
+        let removedUUIDs = TestBox<[UUID]>([])
+        service.websiteDataStoreRemover = { uuid in
+            removedUUIDs.value.append(uuid)
+        }
+        await service.clearPrivacyWebData()
+        let privacyUUID = try XCTUnwrap(UUID(uuidString: YtdlpService.privacyDataStoreIdentifier))
+        let privacyBoundaryUUID = try XCTUnwrap(UUID(uuidString: YtdlpService.privacyBoundaryDataStoreIdentifier))
+        XCTAssertTrue(removedUUIDs.value.contains(privacyUUID))
+        XCTAssertTrue(removedUUIDs.value.contains(privacyBoundaryUUID))
+    }
+
+    func testPrivacyParsesPostIdentityAndSanitizesCapturedHeaders() {
+        XCTAssertTrue(YtdlpService.isPrivacyURL("https://privacy.com.br/post/48555ea0-96cb-43f6-96c0-ddfac1322de7/Creator"))
+        XCTAssertTrue(YtdlpService.isPrivacyURL("https://www.privacy.com.br/post/1234"))
+        XCTAssertFalse(YtdlpService.isPrivacyURL("https://notprivacy.com.br/post/1234"))
+
+        let identity = YtdlpService.privacyPostIdentity(from: "https://privacy.com.br/post/48555ea0-96cb-43f6-96c0-ddfac1322de7/Creator")
+        XCTAssertEqual(identity?.postID, "48555ea0-96cb-43f6-96c0-ddfac1322de7")
+        XCTAssertEqual(identity?.creator, "Creator")
+
+        let headers = YtdlpService.sanitizedPrivacyHeaders(from: [
+            "Content": "signed-player-token",
+            "Authorization": "Bearer jwt.payload.sig",
+            "X-Custom-Token": "abc123",
+            "Host": "evil.example",
+            "Cookie": "session=secret",
+            "Origin": "https://evil.example",
+            "Referer": "https://evil.example/",
+            "User-Agent": "Spoofed",
+            "Bad\r\nHeader": "value",
+            "X-Injected": "ok\r\nEvil: 1"
+        ])
+        XCTAssertEqual(headers, [
+            .init(name: "Authorization", value: "Bearer jwt.payload.sig"),
+            .init(name: "Content", value: "signed-player-token"),
+            .init(name: "X-Custom-Token", value: "abc123")
+        ])
+
+        XCTAssertNil(YtdlpService.privacyCapturedStream(
+            url: "http://cdn.example.test/playlist.m3u8",
+            frameURL: "https://privacy.com.br/post/1",
+            rawHeaders: ["Content": "tok"]
+        ))
+        XCTAssertNil(YtdlpService.privacyCapturedStream(
+            url: "https://cdn.example.test/video.mp4",
+            frameURL: "https://privacy.com.br/post/1",
+            rawHeaders: ["Content": "tok"]
+        ))
+        let captured = YtdlpService.privacyCapturedStream(
+            url: "https://cdn.example.test/hls/master.m3u8",
+            frameURL: "https://privacy.com.br/post/1",
+            rawHeaders: ["Content": "tok"]
+        )
+        XCTAssertEqual(captured?.url, "https://cdn.example.test/hls/master.m3u8")
+        XCTAssertEqual(captured?.headers, [.init(name: "Content", value: "tok")])
+    }
+
+    func testPrivacyNavigationDelegateAndSafariCookieFiltering() throws {
+        XCTAssertTrue(YtdlpService.PrivacyNavigationDelegate.allowsNavigation(
+            to: URL(string: "https://privacy.com.br/post/1234/Creator"), isMainFrame: true
+        ))
+        XCTAssertFalse(YtdlpService.PrivacyNavigationDelegate.allowsNavigation(
+            to: URL(string: "https://evil.example/login"), isMainFrame: true
+        ))
+        XCTAssertTrue(YtdlpService.PrivacyNavigationDelegate.allowsNavigation(
+            to: URL(string: "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile"), isMainFrame: false
+        ))
+        XCTAssertTrue(YtdlpService.PrivacyNavigationDelegate.allowsNavigation(
+            to: URL(string: "https://www.google.com/recaptcha/api2/anchor"), isMainFrame: false
+        ))
+        XCTAssertFalse(YtdlpService.PrivacyNavigationDelegate.allowsNavigation(
+            to: URL(string: "https://challenges.cloudflare.com/"), isMainFrame: true
+        ))
+
+        let sessionCookie = try XCTUnwrap(HTTPCookie(properties: [
+            .name: "session", .value: "abc", .domain: ".privacy.com.br", .path: "/"
+        ]))
+        let cfCookie = try XCTUnwrap(HTTPCookie(properties: [
+            .name: "cf_clearance", .value: "xyz", .domain: ".privacy.com.br", .path: "/"
+        ]))
+        let otherCookie = try XCTUnwrap(HTTPCookie(properties: [
+            .name: "session", .value: "other", .domain: ".example.com", .path: "/"
+        ]))
+        let filtered = YtdlpService.privacySessionCookies(from: [sessionCookie, cfCookie, otherCookie])
+        XCTAssertEqual(filtered.map(\.name), ["session"])
+        XCTAssertTrue(YtdlpService.privacyCookiesToSeed(filtered, existing: [sessionCookie]).isEmpty)
+    }
+
+    func testPrivacyMetadataAndDownloadForwardCapturedTokenHeadersAndRefreshOn423() async throws {
+        let pageURL = "https://privacy.com.br/post/48555ea0-96cb-43f6-96c0-ddfac1322de7/Creator"
+        let firstPlaylist = "https://cdn.example.test/video/master.m3u8"
+        let refreshedPlaylist = "https://cdn.example.test/video/master-v2.m3u8"
+        let sessionUA = "Mozilla/5.0 PrivacyWebKitFixture"
+
+        let loadCount = TestBox<Int>(0)
+        service.privacyBrowserSessionLoader = { _ in
+            loadCount.value += 1
+            if loadCount.value == 1 {
+                return YtdlpService.PrivacyBrowserSession(
+                    pageHTML: """
+                    <html><head>
+                    <meta property="og:title" content="Creator Post Title">
+                    <meta property="og:image" content="https://cdn.example.test/poster.jpg">
+                    </head><body></body></html>
+                    """,
+                    playlistURL: firstPlaylist,
+                    frameURL: pageURL,
+                    headers: [.init(name: "Content", value: "token-v1")],
+                    userAgent: sessionUA
+                )
+            }
+            return YtdlpService.PrivacyBrowserSession(
+                pageHTML: "<html></html>",
+                playlistURL: refreshedPlaylist,
+                frameURL: pageURL,
+                headers: [.init(name: "Content", value: "token-v2")],
+                userAgent: sessionUA
+            )
+        }
+
+        let probeCalls = TestBox<[[String]]>([])
+        let downloadCalls = TestBox<[[String]]>([])
+        service.processRunner = MockYtdlpProcessRunner(
+            mockCommand: { args in
+                if args.contains("--dump-json") {
+                    probeCalls.value.append(args)
+                    throw YtdlpError.commandFailed("probe unavailable in unit test")
+                }
+                return ""
+            },
+            mockDownload: { args in
+                downloadCalls.value.append(args)
+                if downloadCalls.value.count == 1 {
+                    throw YtdlpError.commandFailed("ERROR: unable to download video data: HTTP Error 423: Locked")
+                }
+                return "/tmp/privacy-test.mp4"
+            }
+        )
+
+        let info = try await service.fetchInfo(url: pageURL)
+        XCTAssertEqual(loadCount.value, 1)
+        XCTAssertEqual(info.id, "48555ea0-96cb-43f6-96c0-ddfac1322de7")
+        XCTAssertEqual(info.title, "Creator Post Title")
+        XCTAssertEqual(info.uploader, "Creator")
+        XCTAssertEqual(info.manifestUrl, firstPlaylist)
+        let probe = try XCTUnwrap(probeCalls.value.first)
+        XCTAssertEqual(probe.last, firstPlaylist)
+        XCTAssertTrue(probe.contains("Content:token-v1"))
+        XCTAssertTrue(probe.contains("Origin:https://privacy.com.br"))
+        XCTAssertTrue(probe.contains("Referer:\(pageURL)"))
+        XCTAssertFalse(probe.contains("--cookies"))
+        XCTAssertFalse(probe.contains("--cookies-from-browser"))
+
+        var options = DownloadOptions.default
+        options.embedThumbnail = false
+        options.embedMetadata = false
+
+        _ = try await service.download(
+            url: pageURL,
+            options: options,
+            mediaInfo: info,
+            onProgress: { _, _, _ in },
+            onOutput: { _ in }
+        )
+
+        // First download attempt reuses the recent session (loadCount stays 1),
+        // hits HTTP 423 Locked, refreshes once (loadCount becomes 2), and succeeds.
+        XCTAssertEqual(loadCount.value, 2)
+        XCTAssertEqual(downloadCalls.value.count, 2)
+        let firstAttempt = downloadCalls.value[0]
+        XCTAssertEqual(firstAttempt.last, firstPlaylist)
+        XCTAssertTrue(firstAttempt.contains("Content:token-v1"))
+        XCTAssertTrue(firstAttempt.contains("--abort-on-unavailable-fragments"))
+        XCTAssertFalse(firstAttempt.contains("--http-chunk-size"))
+        XCTAssertFalse(firstAttempt.contains("--cookies"))
+        XCTAssertFalse(firstAttempt.contains("--cookies-from-browser"))
+
+        let secondAttempt = downloadCalls.value[1]
+        XCTAssertEqual(secondAttempt.last, refreshedPlaylist)
+        XCTAssertTrue(secondAttempt.contains("Content:token-v2"))
+        XCTAssertFalse(secondAttempt.contains("Content:token-v1"))
+    }
+
+    func testPrivacyCaptureHandlerReplacesChangedTokenAndBindsToTargetPost() throws {
+        let handler = YtdlpService.PrivacyCaptureMessageHandler()
+        let url = "https://cdn.example.test/hls/master.m3u8"
+        let postA = try XCTUnwrap(URL(string: "https://privacy.com.br/post/post-a/Creator"))
+        let postB = try XCTUnwrap(URL(string: "https://privacy.com.br/post/post-b/Other"))
+
+        let first = try XCTUnwrap(YtdlpService.privacyCapturedStream(
+            url: url, frameURL: postA.absoluteString, rawHeaders: ["Content": "token-v1"]
+        ))
+        let second = try XCTUnwrap(YtdlpService.privacyCapturedStream(
+            url: url, frameURL: postA.absoluteString, rawHeaders: ["Content": "token-v2"]
+        ))
+        let headerless = try XCTUnwrap(YtdlpService.privacyCapturedStream(
+            url: url, frameURL: postA.absoluteString, rawHeaders: [:]
+        ))
+
+        handler.record(first)
+        XCTAssertEqual(handler.bestStream?.headers, [.init(name: "Content", value: "token-v1")])
+        handler.record(second)
+        XCTAssertEqual(handler.bestStream?.headers, [.init(name: "Content", value: "token-v2")])
+        handler.record(headerless)
+        XCTAssertEqual(handler.bestStream?.headers, [.init(name: "Content", value: "token-v2")])
+
+        XCTAssertTrue(YtdlpService.privacyStreamMatchesTarget(second, currentPageURL: postA, targetURL: postA))
+        XCTAssertFalse(YtdlpService.privacyStreamMatchesTarget(second, currentPageURL: postB, targetURL: postA))
+        let streamFromB = try XCTUnwrap(YtdlpService.privacyCapturedStream(
+            url: url, frameURL: postB.absoluteString, rawHeaders: ["Content": "token-b"]
+        ))
+        XCTAssertFalse(YtdlpService.privacyStreamMatchesTarget(streamFromB, currentPageURL: postA, targetURL: postA))
+
+        handler.reset()
+        XCTAssertNil(handler.bestStream)
+    }
+
+    func testPrivacyExplicitNoneBrowserSourceAndCacheScopeAndClearInvalidation() async throws {
+        XCTAssertNil(YtdlpService.effectivePrivacyBrowserCookieSource(explicit: "none", configured: "safari"))
+        XCTAssertEqual(YtdlpService.effectivePrivacyBrowserCookieSource(explicit: nil, configured: "safari"), "safari")
+        XCTAssertEqual(YtdlpService.effectivePrivacyBrowserCookieSource(explicit: "", configured: "safari"), "safari")
+        XCTAssertEqual(YtdlpService.effectivePrivacyBrowserCookieSource(explicit: "chrome", configured: "safari"), "chrome")
+
+        let pageURL = "https://privacy.com.br/post/00000000-0000-4000-8000-000000000001/Creator"
+        let playlist = "https://cdn.example.test/video/master.m3u8"
+        let loadCount = TestBox<Int>(0)
+        service.privacyBrowserSessionLoader = { _ in
+            loadCount.value += 1
+            return YtdlpService.PrivacyBrowserSession(
+                pageHTML: "<html></html>",
+                playlistURL: playlist,
+                frameURL: pageURL,
+                headers: [.init(name: "Content", value: "tok-\(loadCount.value)")],
+                userAgent: "Mozilla/5.0 Fixture"
+            )
+        }
+        service.processRunner = MockYtdlpProcessRunner(
+            mockCommand: { args in
+                if args.contains("--dump-json") {
+                    throw YtdlpError.commandFailed("probe unavailable in unit test")
+                }
+                return ""
+            },
+            mockDownload: { _ in "/tmp/privacy-scope-test.mp4" }
+        )
+
+        // Fetch on direct route with no cookies -> caches once (loadCount = 1).
+        _ = try await service.fetchInfo(url: pageURL, browserCookieSource: "none")
+        XCTAssertEqual(loadCount.value, 1)
+
+        // Download with different login inputs (rawCookies) must miss cache (loadCount = 2).
+        var optsWithCookies = DownloadOptions.default
+        optsWithCookies.rawCookies = "session=different"
+        optsWithCookies.browserCookieSource = "none"
+        optsWithCookies.embedThumbnail = false
+        optsWithCookies.embedMetadata = false
+        _ = try await service.download(
+            url: pageURL,
+            options: optsWithCookies,
+            mediaInfo: nil,
+            onProgress: { _, _, _ in },
+            onOutput: { _ in }
+        )
+        XCTAssertEqual(loadCount.value, 2)
+
+        // Clearing Privacy web data must invalidate the cached session too (loadCount = 3).
+        service.websiteDataStoreRemover = { _ in }
+        await service.clearPrivacyWebData()
+        _ = try await service.download(
+            url: pageURL,
+            options: optsWithCookies,
+            mediaInfo: nil,
+            onProgress: { _, _, _ in },
+            onOutput: { _ in }
+        )
+        XCTAssertEqual(loadCount.value, 3)
     }
 
     func testAssumedWidescreenResolutionClampsHugeHeights() {

@@ -14,6 +14,7 @@ extension LanguageService {
         "ytdlp_err_recu_me_did_not_return": "Recu.me did not return a playable HLS stream for this recording.",
         "ytdlp_err_recu_me_did_not_answer": "Recu.me did not answer the video request. Check the connection, then retry.",
         "ytdlp_err_recu_me_verification_or_sign": "Recu.me verification or sign-in did not finish within 5 minutes.",
+        "ytdlp_err_privacy_verification_or_sign": "Privacy.com.br sign-in or video playback did not start within 5 minutes.",
         "ytdlp_err_recu_me_s_player_did": "Recu.me's player did not start. Retry in a moment.",
         "ytdlp_err_recu_me_rejected_the_refreshed": "Recu.me rejected the refreshed video token. Retry in a moment.",
         "ytdlp_err_unsupported_protected_site_url_expected": "Unsupported protected-site URL. Expected /<model>/video/<id>/play.",
