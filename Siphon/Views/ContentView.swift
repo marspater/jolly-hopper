@@ -97,7 +97,7 @@ struct ContentView: View {
                             ytdlpService: downloadManager.ytdlpService
                         )
                         await updateChecker.checkForUpdates()
-                        if updateChecker.hasUpdate {
+                        if updateChecker.hasUpdate && !updateChecker.isInstallPendingOrRunning {
                             // A window shows one presentation at a time: an alert
                             // raised under the What's New sheet is dropped.
                             if appState.showWhatsNew {

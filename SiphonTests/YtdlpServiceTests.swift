@@ -2083,6 +2083,43 @@ final class YtdlpServiceTests: XCTestCase {
         }
     }
 
+    func testBeegHLSMasterHonorsPickedQualityAndResolutionLimit() async throws {
+        let pageURL = "https://beeg.com/-0773966699255726"
+        let stream = "https://video.beeg.com/key=testkey,end=9999/data=123/media=hls4A/multi=640x360:360p:avc,1920x1080:1080p:avc/_TPL_/773966699255726.mp4.m3u8"
+        service.beegMediaResolver = { _ in
+            YtdlpService.BeegExtractedMedia(streamURL: stream, pageURL: pageURL, title: "Clip",
+                                            thumbnailURL: nil, duration: nil)
+        }
+        let capturedArgs = TestBox<[String]>([])
+        service.processRunner = MockYtdlpProcessRunner(mockDownload: { args in
+            capturedArgs.value = args
+            return "/tmp/beeg-test.mp4"
+        })
+        let info = MediaInfo(id: pageURL, title: "Clip", formats: [
+            MediaFormat(formatId: "360", ext: "mp4", resolution: "640x360"),
+            MediaFormat(formatId: "1080", ext: "mp4", resolution: "1920x1080"),
+            MediaFormat(formatId: "portrait", ext: "mp4", resolution: "1080x1920")
+        ], webpageUrl: pageURL, manifestUrl: stream)
+
+        var picked = DownloadOptions.default
+        picked.selectedFormatId = "360"
+        var limited = DownloadOptions.default
+        limited.videoResolution = .r360p
+        var portrait = DownloadOptions.default
+        portrait.selectedFormatId = "portrait"
+        for (var options, height) in [(picked, 360), (limited, 360), (portrait, 1080)] {
+            options.embedThumbnail = false
+            options.embedMetadata = false
+            _ = try await service.download(url: pageURL, options: options, mediaInfo: info,
+                                           onProgress: { _, _, _ in }, onOutput: { _ in })
+            let index = try XCTUnwrap(capturedArgs.value.firstIndex(of: "-f"))
+            XCTAssertEqual(capturedArgs.value[index + 1], "b/best")
+            let sort = try XCTUnwrap(capturedArgs.value.firstIndex(of: "-S"))
+            XCTAssertEqual(capturedArgs.value[sort + 1], "res:\(height)")
+            XCTAssertTrue(capturedArgs.value.contains(stream))
+        }
+    }
+
     func testBeegFetchInfoResolvesDirectHLSAndMetadata() async throws {
         let testURL = "https://beeg.com/-0773966699255726"
         let mockStream = "https://video.beeg.com/key=testkey,end=9999/data=123/media=hls4A/multi=640x360:360p:avc,1920x1080:1080p:avc/_TPL_/773966699255726.mp4.m3u8"
@@ -5108,6 +5145,31 @@ final class YtdlpServiceTests: XCTestCase {
         // yt-dlp takes the last value; it must be Siphon's pacing, not the user's 16.
         let index = try XCTUnwrap(capturedArgs.value.lastIndex(of: "--concurrent-fragments"))
         XCTAssertEqual(capturedArgs.value[index + 1], "1")
+    }
+
+    func testUserRefererAndUserAgentReplaceSiphonDefaults() async throws {
+        let capturedArgs = TestBox<[String]>([])
+        service.processRunner = MockYtdlpProcessRunner(mockDownload: { args in
+            capturedArgs.value = args
+            return "/tmp/referer-test.mp4"
+        })
+        var options = DownloadOptions.default
+        options.embedThumbnail = false
+        options.embedMetadata = false
+        let info = MediaInfo(id: "v", title: "Clip", webpageUrl: "https://example.com/v")
+
+        for extra in [nil, "--referer https://a.example/ --user-agent X"] {
+            options.additionalArguments = extra
+            _ = try await service.download(url: "https://example.com/v", options: options, mediaInfo: info,
+                                           onProgress: { _, _, _ in }, onOutput: { _ in })
+            let args = capturedArgs.value
+            XCTAssertEqual(args.filter { $0 == "--user-agent" }.count, 1)
+            XCTAssertEqual(args.contains("Referer:https://example.com/"), extra == nil)
+            if extra != nil {
+                let index = try XCTUnwrap(args.firstIndex(of: "--user-agent"))
+                XCTAssertEqual(args[index + 1], "X")
+            }
+        }
     }
 
     func testRecuDownloadReusesPreviewResolutionOnce() async throws {

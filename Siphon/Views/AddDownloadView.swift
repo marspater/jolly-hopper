@@ -302,6 +302,7 @@ struct AddDownloadView: View {
            let customPresetID = UUID(uuidString: selectedCustomPresetIdString),
            let customPreset = loadedPresets.first(where: { $0.id == customPresetID }) {
             applyCustomPreset(customPreset)
+            loadFormatDefaults()
             selectedPresetName = customPreset.name
         } else {
             selectedPresetName = DownloadPreset(rawValue: selectedPreset)?.title(lang: languageService)
@@ -371,6 +372,7 @@ struct AddDownloadView: View {
         if let customPresetID = UUID(uuidString: selectedCustomPresetIdString),
            let customPreset = newPresets.first(where: { $0.id == customPresetID }) {
             applyCustomPreset(customPreset)
+            loadFormatDefaults()
             selectedPresetName = customPreset.name
         }
     }
@@ -1580,7 +1582,7 @@ struct AddDownloadView: View {
                 Text(languageService.s("cancel"))
             }
             .buttonStyle(.siphonSecondary)
-            .keyboardShortcut(.escape)
+            .keyboardShortcut(.cancelAction)
 
             if inputMode == .batch {
                 let count = extractBatchUrls(from: batchUrlsText).count
@@ -1670,29 +1672,7 @@ struct AddDownloadView: View {
                 selectedSubtitleLangs.removeAll()
 
                 // Extract Codecs
-                var codecs: Set<String> = []
-                var codecOptions: [CodecOption] = []
-
-                if let formats = info.formats {
-                    for format in formats where format.isDownloadable {
-                        if let vcodec = format.vcodec, vcodec != "none" {
-                            if vcodec.hasPrefix("avc1"), !codecs.contains("h264") {
-                                codecs.insert("h264")
-                                codecOptions.append(CodecOption(id: "h264", name: "H.264"))
-                            } else if vcodec.hasPrefix("vp9"), !codecs.contains("vp9") {
-                                codecs.insert("vp9")
-                                codecOptions.append(CodecOption(id: "vp9", name: "VP9"))
-                            } else if vcodec.hasPrefix("av01"), !codecs.contains("av1") {
-                                codecs.insert("av1")
-                                codecOptions.append(CodecOption(id: "av1", name: "AV1"))
-                            } else if vcodec.hasPrefix("hev1") || vcodec.hasPrefix("hvc1"), !codecs.contains("h265") {
-                                codecs.insert("h265")
-                                codecOptions.append(CodecOption(id: "h265", name: "H.265 (HEVC)"))
-                            }
-                        }
-                    }
-                }
-                availableCodecs = codecOptions.sorted(by: { $0.name < $1.name })
+                availableCodecs = Self.detectedCodecOptions(info.formats ?? [])
                 // Don't reset selectedCodec here - preserve preset selection
                 availableSubtitles = subs
 
@@ -1985,7 +1965,9 @@ struct AddDownloadView: View {
     static func resolvedSubtitleLanguages(selected: Set<String>, preferred: String, available: [SubtitleOption]) -> [String] {
         let validSelection = available.isEmpty ? selected : selected.intersection(available.map(\.id))
         if !validSelection.isEmpty { return validSelection.sorted() }
-        if !preferred.isEmpty, available.isEmpty || available.contains(where: { $0.id == preferred }) { return [preferred] }
+        let wanted = DownloadOptions.subtitleLanguageCodes(preferred)
+            .filter { code in available.isEmpty || available.contains { $0.id == code } }
+        if !wanted.isEmpty { return wanted }
         if available.contains(where: { $0.id == "en" }) { return ["en"] }
         return [available.map(\.id).sorted().first ?? "en"]
     }
@@ -1995,8 +1977,14 @@ struct AddDownloadView: View {
         return availableSubtitles.first { $0.id == code }?.name ?? code
     }
 
+    static func detectedCodecOptions(_ formats: [MediaFormat]) -> [CodecOption] {
+        let names: [(VideoCodec, String)] = [(.av1, "AV1"), (.h264, "H.264"), (.h265, "H.265 (HEVC)"), (.vp9, "VP9")]
+        return names.filter { codec, _ in formats.contains { $0.isDownloadable && $0.codecMatches(codec) } }
+            .map { CodecOption(id: $0.0.rawValue, name: $0.1) }
+    }
+
     static func batchSubtitleCodes(_ text: String) -> [String] {
-        let codes = text.split { $0 == "," || $0.isWhitespace }.map(String.init).filter(YtdlpService.isSafeSubtitleLanguage)
+        let codes = DownloadOptions.subtitleLanguageCodes(text).filter(YtdlpService.isSafeSubtitleLanguage)
         return codes.isEmpty ? ["en"] : Array(Set(codes)).sorted()
     }
 
@@ -2050,25 +2038,30 @@ struct AddDownloadView: View {
             sponsorBlock = defaults.bool(forKey: UserDefaultsKeys.sponsorBlock)
         }
 
-        if selectedCustomPresetIdString.isEmpty {
-            let fileTypeStr = defaults.string(forKey: UserDefaultsKeys.defaultFileType) ?? "mp4"
-            if let matched = MediaFileType.allCases.first(where: { $0.rawValue.lowercased() == fileTypeStr.lowercased() }) {
-                fileType = matched
-                isVideoTab = matched.isVideo
-            }
+        loadFormatDefaults()
+    }
 
-            let resStr = defaults.string(forKey: UserDefaultsKeys.defaultVideoResolution) ?? "r1080p"
-            if let res = VideoResolution(rawValue: resStr) {
-                videoResolution = res
-            }
+    /// Selecting any preset writes these keys, so a later Settings change wins,
+    /// as it does for quick downloads.
+    private func loadFormatDefaults() {
+        let defaults = userDefaults
+        let fileTypeStr = defaults.string(forKey: UserDefaultsKeys.defaultFileType) ?? "mp4"
+        if let matched = MediaFileType.allCases.first(where: { $0.rawValue.lowercased() == fileTypeStr.lowercased() }) {
+            fileType = matched
+            isVideoTab = matched.isVideo
+        }
 
-            // Same fallbacks as Settings, so a fresh install matches what it shows.
-            selectedCodec = defaults.string(forKey: UserDefaultsKeys.defaultVideoCodec) ?? "h264"
-            selectedAudioCodec = defaults.string(forKey: UserDefaultsKeys.defaultAudioCodec) ?? "aac"
+        let resStr = defaults.string(forKey: UserDefaultsKeys.defaultVideoResolution) ?? "r1080p"
+        if let res = VideoResolution(rawValue: resStr) {
+            videoResolution = res
+        }
 
-            if let fallback = defaults.string(forKey: UserDefaultsKeys.resolutionFallbackPolicy) {
-                resolutionFallbackPolicyRaw = fallback
-            }
+        // Same fallbacks as Settings, so a fresh install matches what it shows.
+        selectedCodec = defaults.string(forKey: UserDefaultsKeys.defaultVideoCodec) ?? "h264"
+        selectedAudioCodec = defaults.string(forKey: UserDefaultsKeys.defaultAudioCodec) ?? "aac"
+
+        if let fallback = defaults.string(forKey: UserDefaultsKeys.resolutionFallbackPolicy) {
+            resolutionFallbackPolicyRaw = fallback
         }
     }
 }

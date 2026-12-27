@@ -728,6 +728,23 @@ struct NotificationFallbackPipeTests {
 }
 
 struct ProcessGroupDrainSafetyTests {
+    @Test("An output overflow does not cancel the job's process controller")
+    func overflowLeavesControllerUsable() async throws {
+        let runner = DefaultYtdlpProcessRunner()
+        let controller = DownloadProcessController()
+        await #expect(throws: YtdlpError.self) {
+            _ = try await runner.runCommand(["/bin/sh", "-c", "yes | head -c 40000000"], processController: controller)
+        }
+        #expect(!controller.isCancelled)
+        let output = try await runner.runCommand(["/bin/echo", "ok"], processController: controller)
+        #expect(output.trimmingCharacters(in: .whitespacesAndNewlines) == "ok")
+
+        controller.cancel()
+        await #expect(throws: (any Error).self) {
+            _ = try await runner.runCommand(["/bin/echo", "ok"], processController: controller)
+        }
+    }
+
     @Test func signalDrainingGroupIgnoresOwnOrInvalidGroup() {
         // Must safely no-op on PID 0, PID 1, and Siphon's own process group.
         DownloadProcessController.signalDrainingGroup(0, leaderStartTime: nil, SIGTERM)

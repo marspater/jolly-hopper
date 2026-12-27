@@ -37,6 +37,17 @@ final class QueueAndErrorUXTests: XCTestCase {
         XCTAssertEqual(AddDownloadView.resolvedSubtitleLanguages(selected: ["fr"], preferred: "en", available: [french, english]), ["fr"])
         XCTAssertEqual(AddDownloadView.batchSubtitleCodes("fr, en fr"), ["en", "fr"])
         XCTAssertEqual(AddDownloadView.batchSubtitleCodes(" --exec "), ["en"])
+        XCTAssertEqual(AddDownloadView.resolvedSubtitleLanguages(selected: [], preferred: "de,fr", available: [french, english]), ["fr"])
+
+        var options = DownloadOptions.default
+        options.applyCustomPresetExtras(CustomPreset(configuration: CustomPresetConfiguration(
+            name: "Two", videoCodec: .h264, audioCodec: .aac, videoResolution: .r1080p, fileType: .mp4,
+            subtitles: CustomPresetSubtitles(downloadSubtitles: true, subtitleLanguage: "embed:en, fr", subtitleFormat: .srt))))
+        XCTAssertEqual(options.subtitleLanguages, ["en", "fr"])
+        XCTAssertTrue(options.embedSubtitles)
+
+        let vp9 = MediaFormat(formatId: "v", ext: "webm", vcodec: "vp09.02.51.10", acodec: "none")
+        XCTAssertEqual(AddDownloadView.detectedCodecOptions([vp9]).map(\.id), ["vp9"])
     }
 
     func testURLDropAcceptsTitleLinesNULTerminatorsAndBinaryWebloc() throws {
@@ -793,7 +804,7 @@ final class QueueAndErrorUXTests: XCTestCase {
         await withTaskGroup(of: Void.self) { group in
             for _ in 0..<10 {
                 group.addTask {
-                    await checker.checkForUpdates()
+                    await checker.checkForUpdates(manual: true)
                 }
             }
         }

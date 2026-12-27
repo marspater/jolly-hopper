@@ -2286,7 +2286,7 @@ public struct DownloadResult: Sendable {
         // Let yt-dlp inspect HLS encryption before choosing a downloader.
         // Forcing FFmpeg skips its FairPlay/DRM rejection and can copy encrypted samples.
 
-        args.append(contentsOf: buildFormatArgs(url: url, options: formatOptions, mediaInfo: formatMediaInfo, deferPostprocessing: bestCamDecryptionKey != nil))
+        args.append(contentsOf: buildFormatArgs(url: url, targetURL: targetURL, options: formatOptions, mediaInfo: formatMediaInfo, deferPostprocessing: bestCamDecryptionKey != nil))
         let codecFallbackWarnings = codecFallbackOutputWarnings(options: options)
         if options.downloadSubtitles {
             let subFormat = options.subtitleFormat?.ytdlpValue ?? "srt"
@@ -3291,7 +3291,7 @@ public struct DownloadResult: Sendable {
         return formats[0].isDownloadable && (formats[0].resolution == nil || formats[0].resolution == "unknown")
     }
 
-    private func buildFormatArgs(url: String? = nil, options: DownloadOptions, mediaInfo: MediaInfo? = nil, deferPostprocessing: Bool = false) -> [String] {
+    private func buildFormatArgs(url: String? = nil, targetURL: String? = nil, options: DownloadOptions, mediaInfo: MediaInfo? = nil, deferPostprocessing: Bool = false) -> [String] {
         var args: [String] = []
 
         let isSynthesizedDirectStream: Bool = {
@@ -3339,7 +3339,23 @@ public struct DownloadResult: Sendable {
         }
 
         // 2. Video format selection
-        if let customFormatId = options.selectedFormatId, !customFormatId.isEmpty, Self.isSafeFormatId(customFormatId) {
+        // Beeg and BoyfriendTV hand yt-dlp the signed HLS master, so the picked quality
+        // is a height limit; their synthesized format ids mean nothing to yt-dlp.
+        let isSiteHLSMaster = [url, mediaInfo?.id].compactMap { $0 }.contains { isBeegURL($0) || isBoyfriendTVURL($0) }
+            && targetURL.map { $0.contains(".m3u8") || $0.contains("media=hls") } == true
+        if isSiteHLSMaster {
+            let picked = options.selectedFormatId.flatMap { id in mediaInfo?.formats?.first { $0.formatId == id } }
+            if picked == nil && options.videoResolution == .worst {
+                args.append(contentsOf: ["-f", "w/b/best"])
+            } else {
+                args.append(contentsOf: ["-f", "b/best"])
+                // `res` is the short side, as parsedHeight is (a `height<=` filter would
+                // misread portrait video), and takes the nearest above when nothing fits.
+                if let height = picked?.parsedHeight ?? options.videoResolution?.maxHeight {
+                    args.append(contentsOf: ["-S", "res:\(height)"])
+                }
+            }
+        } else if let customFormatId = options.selectedFormatId, !customFormatId.isEmpty, Self.isSafeFormatId(customFormatId) {
             let formatId: String
             if isSynthesizedDirectStream {
                 formatId = "b/best"
@@ -8384,7 +8400,7 @@ public struct DownloadResult: Sendable {
                 }
             } else if isSafari {
                 let safariUA = Self.safariUserAgent
-                args.append(contentsOf: ["--user-agent", safariUA])
+                Self.appendDefaultOption("--user-agent", safariUA, to: &args)
                 args.append(contentsOf: ["--add-header", "Accept-Language:en-US,en;q=0.9"])
                 if !isPornhub {
                     args.append(contentsOf: ["--extractor-args", isBoyfriendTV ? "generic:impersonate=safari" : "generic:impersonate"])
@@ -8395,7 +8411,7 @@ public struct DownloadResult: Sendable {
                 let secChUa = "\"Chromium\";v=\"126\", \"Google Chrome\";v=\"126\", \"Not-A.Brand\";v=\"99\""
 
                 // Anti-bot flags for Cloudflare & rate limits
-                args.append(contentsOf: ["--user-agent", defaultUA])
+                Self.appendDefaultOption("--user-agent", defaultUA, to: &args)
                 args.append(contentsOf: ["--add-header", "Sec-Ch-Ua:\(secChUa)"])
                 args.append(contentsOf: ["--add-header", "Sec-Ch-Ua-Mobile:?0"])
                 args.append(contentsOf: ["--add-header", "Sec-Ch-Ua-Platform:\"macOS\""])
@@ -8584,7 +8600,7 @@ public struct DownloadResult: Sendable {
             let scheme = components.scheme ?? "https"
             let origin = "\(scheme)://\(host)"
             let referer = "\(origin)/"
-            if !args.contains("Referer:\(referer)") && !args.contains(where: { $0.hasPrefix("Referer:") }) {
+            if !Self.setsOption(args, "--referer") && !args.contains(where: { $0.hasPrefix("Referer:") }) {
                 args.append(contentsOf: ["--add-header", "Referer:\(referer)"])
             }
             if !args.contains("Origin:\(origin)") && !args.contains(where: { $0.hasPrefix("Origin:") }) {

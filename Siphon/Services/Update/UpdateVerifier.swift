@@ -159,7 +159,13 @@ public struct UpdateVerifier: Sendable {
               executableName != ".." else {
             throw UpdateVerificationError.verificationFailed("App bundle has no executable main binary")
         }
-        let executableURL = bundleURL.appendingPathComponent("Contents/MacOS").appendingPathComponent(executableName)
+        // The path is built from the directory listing, never from the Info.plist string.
+        let macOSURL = bundleURL.appendingPathComponent("Contents/MacOS")
+        guard let diskName = (try? FileManager.default.contentsOfDirectory(atPath: macOSURL.path))?
+            .first(where: { $0 == executableName }) else {
+            throw UpdateVerificationError.verificationFailed("App bundle has no executable main binary")
+        }
+        let executableURL = macOSURL.appendingPathComponent(diskName)
         guard executableURL.standardizedFileURL.path.hasPrefix(bundleURL.standardizedFileURL.path + "/"),
               let values = try? executableURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
               values.isRegularFile == true, values.isSymbolicLink != true,
